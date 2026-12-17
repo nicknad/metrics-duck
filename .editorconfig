@@ -1,0 +1,15 @@
+root = true
+
+[*.cs]
+# Banned API usage is a build error (TreatWarningsAsErrors also escalates it).
+dotnet_diagnostic.RS0030.severity = error
+
+# PublicAPI tracking is mandatory for the library project, and public APIs must stay nullable-annotated.
+dotnet_public_api_analyzer.require_api_files = true
+dotnet_diagnostic.RS0041.severity = error
+
+# Meziantou.Analyzer style/layout opinions that conflict with this repo's cohesive internal files
+# and callback-heavy exporter methods. Keep its correctness, async, performance, and security rules on.
+dotnet_diagnostic.MA0008.severity = none
+dotnet_diagnostic.MA0048.severity = none
+dotnet_diagnostic.MA0051.severity = none

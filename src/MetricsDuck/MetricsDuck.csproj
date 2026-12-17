@@ -1,0 +1,32 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <IsPackable>true</IsPackable>
+    <PackageId>MetricsDuck</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>MetricsDuck</Authors>
+    <Description>OpenTelemetry metric exporter that stages metrics in embedded DuckDB and writes immutable, hive-partitioned Parquet files.</Description>
+    <PackageTags>opentelemetry;metrics;duckdb;parquet</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="DuckDB.NET.Data.Full" Version="2.0.1" />
+    <PackageReference Include="OpenTelemetry" Version="1.22.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="MetricsDuck.Tests" />
+  </ItemGroup>
+
+</Project>

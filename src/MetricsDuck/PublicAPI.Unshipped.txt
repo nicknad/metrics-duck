@@ -1,0 +1,44 @@
+#nullable enable
+MetricsDuck.DuckDbMetricExporter
+MetricsDuck.DuckDbMetricExporter.DataDirectory.get -> string!
+MetricsDuck.DuckDbMetricExporter.DuckDbMetricExporter(MetricsDuck.DuckDbMetricExporterOptions! options) -> void
+MetricsDuck.DuckDbMetricExporterExtensions
+MetricsDuck.DuckDbMetricExporterOptions
+MetricsDuck.DuckDbMetricExporterOptions.CompactionInterval.get -> System.TimeSpan
+MetricsDuck.DuckDbMetricExporterOptions.CompactionInterval.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.CompactionMinAge.get -> System.TimeSpan
+MetricsDuck.DuckDbMetricExporterOptions.CompactionMinAge.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.CompactionTargetFileBytes.get -> long
+MetricsDuck.DuckDbMetricExporterOptions.CompactionTargetFileBytes.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.DataDirectory.get -> string!
+MetricsDuck.DuckDbMetricExporterOptions.DataDirectory.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.DuckDbMetricExporterOptions() -> void
+MetricsDuck.DuckDbMetricExporterOptions.EnableBackgroundMaintenance.get -> bool
+MetricsDuck.DuckDbMetricExporterOptions.EnableBackgroundMaintenance.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.ExportIntervalMilliseconds.get -> int
+MetricsDuck.DuckDbMetricExporterOptions.ExportIntervalMilliseconds.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.ExportTimeoutMilliseconds.get -> int
+MetricsDuck.DuckDbMetricExporterOptions.ExportTimeoutMilliseconds.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.FlushAge.get -> System.TimeSpan
+MetricsDuck.DuckDbMetricExporterOptions.FlushAge.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.FlushByteThreshold.get -> long
+MetricsDuck.DuckDbMetricExporterOptions.FlushByteThreshold.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.FlushRowThreshold.get -> int
+MetricsDuck.DuckDbMetricExporterOptions.FlushRowThreshold.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.IncludeExemplars.get -> bool
+MetricsDuck.DuckDbMetricExporterOptions.IncludeExemplars.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.MaxExportBatchSize.get -> int?
+MetricsDuck.DuckDbMetricExporterOptions.MaxExportBatchSize.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.MaxStagedBytes.get -> long
+MetricsDuck.DuckDbMetricExporterOptions.MaxStagedBytes.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.MaxStagedRows.get -> int
+MetricsDuck.DuckDbMetricExporterOptions.MaxStagedRows.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.PartitionByHour.get -> bool
+MetricsDuck.DuckDbMetricExporterOptions.PartitionByHour.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.RetentionPeriod.get -> System.TimeSpan
+MetricsDuck.DuckDbMetricExporterOptions.RetentionPeriod.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.TemporalityPreference.get -> OpenTelemetry.Metrics.MetricReaderTemporalityPreference
+MetricsDuck.DuckDbMetricExporterOptions.TemporalityPreference.set -> void
+override MetricsDuck.DuckDbMetricExporter.Export(in OpenTelemetry.Batch<OpenTelemetry.Metrics.Metric!> batch) -> OpenTelemetry.ExportResult
+static MetricsDuck.DuckDbMetricExporterExtensions.AddDuckDbExporter(this OpenTelemetry.Metrics.MeterProviderBuilder! builder, MetricsDuck.DuckDbMetricExporterOptions! options) -> OpenTelemetry.Metrics.MeterProviderBuilder!
+static MetricsDuck.DuckDbMetricExporterExtensions.AddDuckDbExporter(this OpenTelemetry.Metrics.MeterProviderBuilder! builder, System.Action<MetricsDuck.DuckDbMetricExporterOptions!>! configure) -> OpenTelemetry.Metrics.MeterProviderBuilder!

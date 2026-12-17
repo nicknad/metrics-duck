@@ -1,0 +1,21 @@
+<Project>
+
+  <!-- Repo-wide analyzer packages. All are development-only (PrivateAssets=all) and do not flow to consumers. -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.BannedApiAnalyzers" Version="5.6.0" PrivateAssets="all" />
+    <PackageReference Include="IDisposableAnalyzers" Version="4.0.8" PrivateAssets="all" />
+    <PackageReference Include="Meziantou.Analyzer" Version="3.0.357" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- Public API tracking applies only to the shipped library project. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'MetricsDuck'">
+    <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" Version="5.6.0" PrivateAssets="all" />
+    <AdditionalFiles Include="$(MSBuildThisFileDirectory)src\MetricsDuck\PublicAPI.Shipped.txt" />
+    <AdditionalFiles Include="$(MSBuildThisFileDirectory)src\MetricsDuck\PublicAPI.Unshipped.txt" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AdditionalFiles Include="$(MSBuildThisFileDirectory)BannedSymbols.txt" />
+  </ItemGroup>
+
+</Project>

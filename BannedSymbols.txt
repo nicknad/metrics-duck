@@ -1,0 +1,9 @@
+// MetricsDuck persists UTC timestamps and culture-invariant identifiers. Local-time and
+// ambient-culture members make on-disk partition keys, SQL literals, or comparisons drift
+// with the host process. Use DateTime/DateTimeOffset.UtcNow, TimeZoneInfo.Utc, and
+// CultureInfo.InvariantCulture explicitly.
+P:System.DateTime.Now;Use DateTime.UtcNow so timestamps and partition bounds stay UTC.
+P:System.DateTimeOffset.Now;Use DateTimeOffset.UtcNow so timestamps and partition bounds stay UTC.
+P:System.TimeZoneInfo.Local;Use explicit UTC or TimeZoneInfo.Utc so partition keys and flush windows do not depend on the host time zone.
+P:System.Globalization.CultureInfo.CurrentCulture;Use CultureInfo.InvariantCulture for persisted strings, SQL literals, and paths.
+P:System.Globalization.CultureInfo.CurrentUICulture;Use CultureInfo.InvariantCulture for persisted strings, SQL literals, and paths.

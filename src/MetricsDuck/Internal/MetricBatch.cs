@@ -1,0 +1,174 @@
+namespace MetricsDuck.Internal;
+
+internal enum MetricTable
+{
+    MetricPoints,
+    Histograms,
+    Exemplars,
+}
+
+internal static class MetricTableNames
+{
+    public const string MetricPoints = "otel_metric_points";
+    public const string Histograms = "otel_histograms";
+    public const string Exemplars = "otel_exemplars";
+
+    public static string ToDirectoryName(this MetricTable table) => table switch
+    {
+        MetricTable.MetricPoints => MetricPoints,
+        MetricTable.Histograms => Histograms,
+        MetricTable.Exemplars => Exemplars,
+        _ => throw new ArgumentOutOfRangeException(nameof(table), table, "Unknown metric table."),
+    };
+
+    public static IReadOnlyList<MetricTable> All(bool includeExemplars) => includeExemplars
+        ? [MetricTable.MetricPoints, MetricTable.Histograms, MetricTable.Exemplars]
+        : [MetricTable.MetricPoints, MetricTable.Histograms];
+}
+
+internal readonly record struct PartitionKey(MetricTable Table, DateOnly Date, int? Hour)
+{
+    public static PartitionKey From(MetricTable table, DateTimeOffset timestamp, bool partitionByHour)
+    {
+        var utc = timestamp.ToUniversalTime();
+        return new PartitionKey(
+            table,
+            DateOnly.FromDateTime(utc.UtcDateTime),
+            partitionByHour ? utc.Hour : null);
+    }
+}
+
+internal sealed record MetricPointRecord(
+    DateTimeOffset Timestamp,
+    string MetricName,
+    string? MetricUnit,
+    string InstrumentKind,
+    string? Temporality,
+    double Value,
+    string[] AttributeKeys,
+    string[] AttributeValues,
+    string[] ResourceKeys,
+    string[] ResourceValues,
+    bool IsOverflow);
+
+internal sealed record HistogramRecord(
+    DateTimeOffset Timestamp,
+    string MetricName,
+    string? MetricUnit,
+    string? Temporality,
+    ulong Count,
+    double Sum,
+    double? Min,
+    double? Max,
+    double[]? ExplicitBounds,
+    ulong[]? BucketCounts,
+    int? ExpScale,
+    ulong? ExpZeroCount,
+    int? PosOffset,
+    ulong[]? PosCounts,
+    int? NegOffset,
+    ulong[]? NegCounts,
+    string[] AttributeKeys,
+    string[] AttributeValues,
+    string[] ResourceKeys,
+    string[] ResourceValues);
+
+internal sealed record ExemplarRecord(
+    DateTimeOffset Timestamp,
+    string MetricName,
+    double Value,
+    string? TraceId,
+    string? SpanId,
+    string[] FilteredKeys,
+    string[] FilteredValues);
+
+internal sealed class MetricBatch
+{
+    public List<MetricPointRecord> Points { get; } = [];
+
+    public List<HistogramRecord> Histograms { get; } = [];
+
+    public List<ExemplarRecord> Exemplars { get; } = [];
+
+    public long EstimatedBytes { get; private set; }
+
+    public int TotalRows => this.Points.Count + this.Histograms.Count + this.Exemplars.Count;
+
+    public bool IsEmpty => this.TotalRows == 0;
+
+    public void Add(MetricPointRecord record)
+    {
+        this.Points.Add(record);
+        this.EstimatedBytes += ByteEstimate.For(record);
+    }
+
+    public void Add(HistogramRecord record)
+    {
+        this.Histograms.Add(record);
+        this.EstimatedBytes += ByteEstimate.For(record);
+    }
+
+    public void Add(ExemplarRecord record)
+    {
+        this.Exemplars.Add(record);
+        this.EstimatedBytes += ByteEstimate.For(record);
+    }
+}
+
+/// <summary>
+/// A deliberately conservative estimate of the payload held by the in-memory staging database.
+/// It is used for flush and backpressure decisions, not for reporting exact process memory.
+/// </summary>
+internal static class ByteEstimate
+{
+    private const long RowOverhead = 64;
+
+    public static long For(MetricPointRecord record)
+    {
+        return RowOverhead
+            + StringBytes(record.MetricName)
+            + StringBytes(record.MetricUnit)
+            + StringBytes(record.InstrumentKind)
+            + StringBytes(record.Temporality)
+            + PairsBytes(record.AttributeKeys, record.AttributeValues)
+            + PairsBytes(record.ResourceKeys, record.ResourceValues);
+    }
+
+    public static long For(HistogramRecord record)
+    {
+        return RowOverhead
+            + StringBytes(record.MetricName)
+            + StringBytes(record.MetricUnit)
+            + StringBytes(record.Temporality)
+            + ArrayBytes(record.ExplicitBounds?.Length, sizeof(double))
+            + ArrayBytes(record.BucketCounts?.Length, sizeof(ulong))
+            + ArrayBytes(record.PosCounts?.Length, sizeof(ulong))
+            + ArrayBytes(record.NegCounts?.Length, sizeof(ulong))
+            + PairsBytes(record.AttributeKeys, record.AttributeValues)
+            + PairsBytes(record.ResourceKeys, record.ResourceValues);
+    }
+
+    public static long For(ExemplarRecord record)
+    {
+        return RowOverhead
+            + StringBytes(record.MetricName)
+            + StringBytes(record.TraceId)
+            + StringBytes(record.SpanId)
+            + PairsBytes(record.FilteredKeys, record.FilteredValues);
+    }
+
+    private static long StringBytes(string? value) => value is null ? 0 : ((long)value.Length * sizeof(char)) + 8;
+
+    private static long PairsBytes(string[] keys, string[] values)
+    {
+        long bytes = 16;
+        for (var i = 0; i < keys.Length; i++)
+        {
+            bytes += StringBytes(keys[i]) + StringBytes(values[i]);
+        }
+
+        return bytes;
+    }
+
+    private static long ArrayBytes(int? length, int elementSize) => length is null ? 0 : 16 + ((long)length.Value * elementSize);
+}

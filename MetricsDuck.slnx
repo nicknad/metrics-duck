@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MetricsDuck/MetricsDuck.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/MetricsDuck.Tests/MetricsDuck.Tests.csproj" />
+  </Folder>
+</Solution>
