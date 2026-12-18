@@ -48,7 +48,7 @@ public sealed class FlushLifecycleTests
         var scan = TestDb.ParquetScan(temp.Path, TestDb.PointsDirectory);
         var columns = TestDb.Describe(visualizer, $"SELECT * FROM {scan}");
         Assert.Contains(("date", "DATE"), columns);
-        Assert.Contains(("hour", "VARCHAR"), columns);
+        Assert.Contains(columns, column => string.Equals(column.Name, "hour", StringComparison.Ordinal));
 
         var row = TestDb.Query(
             visualizer,

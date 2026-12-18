@@ -6,7 +6,7 @@ Because the exporter never opens a shared `.duckdb` file, a separate visualizati
 
 - Targets **.NET 10** and **.NET 11** (`net10.0;net11.0`).
 - Built on `DuckDB.NET.Data.Full` 2.0.1 and `OpenTelemetry` 1.22.0.
-- Uses DuckDB's appender API for staging (no row-by-row `INSERT`), atomic temp-file renames for publication, and background maintenance for compaction and retention.
+- Uses DuckDB's appender API for staging in one transaction per non-empty batch (no row-by-row `INSERT`), atomic temp-file renames for publication, and background maintenance for compaction and retention.
 
 ## How it works
 
@@ -17,7 +17,7 @@ PeriodicExportingMetricReader (e.g. every 10 s)
 Materialize metric points synchronously while the batch is valid
         │
         ▼
-DuckDbMetricExporter ──▶ private in-memory DuckDB staging tables (DuckDBAppender)
+DuckDbMetricExporter ──▶ private in-memory DuckDB staging tables (DuckDBAppender, one transaction per batch)
         │                  attributes are staged as parallel VARCHAR[] columns,
         │                  then converted with map(keys, values) during COPY
         │
@@ -37,7 +37,7 @@ ParquetMaintenanceService (out of band)
   - deletes expired partition directories with System.IO
 ```
 
-Every mutating operation on staging is serialized, so concurrent `Export`, `ForceFlush`, shutdown, and background maintenance calls are thread-safe. Staging is bounded by `MaxStagedRows` and `MaxStagedBytes`; when a flush fails or cannot make room, the incoming batch is rejected with `ExportResult.Failure` instead of growing memory without bound.
+Every mutating operation on staging is serialized, so concurrent `Export`, `ForceFlush`, shutdown, and background maintenance calls are thread-safe. Staging is bounded by `MaxStagedRows` and `MaxStagedBytes`; when a flush fails or cannot make room, the incoming batch is rejected with `ExportResult.Failure` instead of growing memory without bound. Rejections record a clear `LastFailure` reason and emit an `ExportBackpressure` event with batch/staged row and byte counts.
 
 ## Setup
 
@@ -156,7 +156,7 @@ For `LongSum`, `DoubleSum`, `LongGauge`, `DoubleGauge`, plus OpenTelemetry's non
 | `resource_attrs` | `MAP(VARCHAR, VARCHAR)` | Normalized resource attributes. |
 | `is_overflow` | `BOOLEAN NOT NULL` | `true` when `otel.metric.overflow = true` is present. |
 | `date` | `DATE` | Hive partition column added by `read_parquet(..., hive_partitioning = true)`. |
-| `hour` | `VARCHAR` | Additional Hive column (`'00'`–`'23'`) when `PartitionByHour = true`. |
+| `hour` | `VARCHAR` or `BIGINT` | Additional Hive column (`'00'`–`'23'`) when `PartitionByHour = true`. DuckDB infers the type from directory values (`'08'` → `VARCHAR`, `'16'` → `BIGINT`); cast it if you need a fixed type. |
 
 Cardinality overflow is handled in both forms: the raw `otel.metric.overflow = 'true'` entry stays in `attributes`, and the typed `is_overflow` column is set so dashboards can exclude or highlight rolled-up points instead of silently treating them as another tag value.
 
@@ -335,7 +335,7 @@ For exponential histograms, use `exp_scale` and `pos_counts`/`pos_offset` instea
 ## Compaction, recovery, and retention
 
 - **Compaction:** runs on the background timer (and on the internal `RunOnce` path) for fragments at least `CompactionMinAge` old and smaller than `CompactionTargetFileBytes`. Existing `compact-*.parquet` outputs are not candidates, so each generation of new fragments is compacted once instead of repeatedly rewriting the accumulated partition history. At least two fragments are combined when possible, so a lone fragment is left untouched. Sources are grouped greedily up to the target, with a bound of 128 sources per group.
-- **Non-blocking maintenance:** compaction reads, ZSTD rewrites, and row-count verification run outside the file publication gate; only short file-namespace operations (candidate validation, source retirement/publication, retention cleanup, and orphan recovery) hold it. Maintenance passes are serialized and check cancellation between groups.
+- **Non-blocking maintenance:** compaction reads, ZSTD rewrites, and row-count verification run outside the file publication gate; only short file-namespace operations (candidate validation, source retirement/publication, retention cleanup, and orphan recovery) hold it. Maintenance passes are serialized and honor shutdown cancellation, including interrupting an in-flight DuckDB count/COPY/verification command.
 - **Verification:** a compacted file is written to a hidden `.compact-*.parquet.tmp`, read back to verify its row count matches the source union, and only then published.
 - **Crash-safe retirement:** sources are renamed into a hidden `.trash/<id>/*.parquet.retired` directory before the compacted file is renamed to `compact-<id>.parquet`. If the process stops mid-compaction, the next maintenance pass restores retired sources when no published output exists, or deletes retired leftovers when output exists. Readers using `*.parquet` globs never see temp, trash, or retired files.
 - **Visibility during compaction:** while a partition is being rewritten there is a brief window where retired sources are hidden before the compacted file is published. Queries see either the old fragments, fewer fragments, or the new compacted file, never duplicates.
@@ -345,11 +345,74 @@ For exponential histograms, use `exp_scale` and `pos_counts`/`pos_offset` instea
 ## Operational notes and limits
 
 - **Single writer:** use one exporter/writer process per `DataDirectory`. Readers can be many and do not need to coordinate with the writer.
-- **In-memory staging:** a hard process crash can lose rows staged since the last flush (bounded by `FlushAge`, `FlushRowThreshold`, and `FlushByteThreshold`). Graceful shutdown and `ForceFlush` flush pending rows. `ForceFlush` and shutdown honor their timeout while waiting on lifecycle/staging locks (an already-running DuckDB write is not preempted), and shutdown flushes and closes staging atomically before waiting for background maintenance, so an in-flight export is either included in the final flush or fails instead of being silently discarded. Periodic exports with no new materialized rows still honor `FlushAge` for previously staged rows.
+- **In-memory staging:** a hard process crash can lose rows staged since the last flush (bounded by `FlushAge`, `FlushRowThreshold`, and `FlushByteThreshold`). Graceful shutdown and `ForceFlush` flush pending rows. Shutdown flushes and closes staging atomically before waiting for background maintenance, so an in-flight export is either included in the final flush or fails instead of being silently discarded. Periodic exports with no new materialized rows still honor `FlushAge` for previously staged rows.
+- **Timeout scope:** `ForceFlush(timeout)` and `Shutdown(timeout)` each apply one monotonic deadline per call. `ForceFlush(timeout)` covers waiting for the exporter lifecycle lock, staging lock, and file-publication gate, plus the DuckDB staging-to-Parquet `COPY` of pending rows. `Shutdown(timeout)` covers the same final flush plus canceling background maintenance, interrupting its in-flight DuckDB command, waiting for the maintenance task to stop, and disposal. If the final flush fails before publication (deadline expiry, DuckDB error, or I/O error), the active command is interrupted or the failure is reported, unpublished temp files are removed, staged rows remain intact, and `false` is returned; a failed or timed-out shutdown stops accepting new exports but leaves staging open. Repeated public `Shutdown` calls are no-ops returning `false` per OpenTelemetry `BaseExporter<T>.Shutdown`'s one-shot contract; retry the staged flush with `ForceFlush` while the store is not finalized, and retry/finalize with `Dispose()` (or provider disposal). Once all partition files have been written, the short publish/truncate commit is allowed to finish without cancellation so readers and staging cannot diverge. If rolling back newly published files hits a best-effort delete failure, any final file left visible is kept as committed and its rows are removed from staging so a retry cannot republish them. `Dispose()` has no deadline, and flushes triggered by `Export` itself have no caller-supplied timeout.
 - **No shared `.duckdb` file:** a persistent visualizer database can be separate from the Parquet dataset; the exporter's staging DuckDB lives only in memory.
 - **Rows are materialized synchronously:** `Export` never keeps `MetricPoint` refs, tag enumerators, or histogram bucket enumerators after returning.
-- **Failures:** DuckDB and I/O exceptions are caught in `Export` and returned as `ExportResult.Failure`; already staged rows are retried on the next flush trigger, `ForceFlush`, or shutdown.
+- **Failures:** DuckDB and I/O exceptions are caught in `Export` and returned as `ExportResult.Failure`; already staged rows are retried on the next flush trigger, `ForceFlush`, or the first shutdown attempt. Each non-empty batch is staged in one DuckDB transaction: the appenders are created, filled, and closed inside that transaction, per-partition row/byte deltas are accumulated while appending and merged into staging counters/tallies only after `COMMIT` (O(partitions) metadata instead of a per-row pending list), and any append, close, or commit failure rolls the whole batch back so a failed batch leaves no partial rows, phantom counters, or dirty partitions. If that `ROLLBACK` itself fails, the store becomes faulted with the primary and rollback errors preserved. A failed batch append records the store failure (`StageAndMaybeFlush`/`batch-append-failed`) and emits one store failure event; `Export` records its own failure info and emits `OperationFailed` only when the store did not already emit that exception. A final-flush failure leaves the store open and reports failure so a later `ForceFlush` (while the store is not finalized) or `Dispose()` can retry instead of discarding staging; repeated public `Shutdown` follows OpenTelemetry's one-shot contract and returns `false`. A backpressure rejection records a `backpressure` failure reason and emits `ExportBackpressure` with batch/staged counts. Failures are surfaced through the `MetricsDuck` `EventSource` (see [Diagnostics and failure handling](#diagnostics-and-failure-handling)).
+- **Faulted store:** `TruncateStagingLocked` and salvage `DELETE` statements run inside an explicit transaction that is rolled back on failure so the connection stays usable; batch staging transactions likewise roll back on append/close/commit failure. If `ROLLBACK` itself fails (during staging or flushing), or if a salvage cleanup `DELETE` fails after a publish/truncate failure left a committed final visible, the original primary failure remains the primary failure, the cleanup/rollback error is recorded and surfaced, and the store enters an explicit **faulted** state. In that state retained final files stay visible (where applicable), but `Flush`, `TryFlush`, `TryFlushAndDispose`, and `StageAndMaybeFlush` all throw the recorded primary fault exception without staging, publishing, or changing counters, so a retry cannot duplicate committed rows or publish a partial batch. The exporter's `Export` returns `Failure`, `ForceFlush`/`Shutdown` return `false`, and `Dispose` applies the terminal policy below.
 - **Not included:** metric descriptions, summary instruments, OTLP protocol support, multi-process writer coordination.
+
+## Diagnostics and failure handling
+
+Failures are recorded (operation, context, and the original exception) and surfaced through the
+`System.Diagnostics.Tracing.EventSource` named **`MetricsDuck`**. Operators can observe them with an
+in-process `EventListener` or any ETW/EventPipe listener; no public API member is needed. This is a
+diagnostic channel addition only — the public API surface is unchanged.
+
+| Event ID | Name | Level | Payload fields |
+| --- | --- | --- | --- |
+| 1 | `FlushFailed` | Error | `operation`, `context`, `exceptionType`, `exceptionMessage`, `stagedRows`, `stagedBytes`, `storeFaulted` |
+| 2 | `FlushTimedOut` | Warning | `operation`, `context`, `exceptionType`, `exceptionMessage`, `stagedRows`, `stagedBytes` |
+| 3 | `CleanupFailed` | Error | `operation`, `primaryExceptionType`, `primaryExceptionMessage`, `cleanupExceptionType`, `cleanupExceptionMessage`, `retainedPartitions`, `stagedRows`, `stagedBytes` |
+| 4 | `OperationFailed` | Error | `operation`, `context`, `exceptionType`, `exceptionMessage`, `stagedRows`, `stagedBytes`, `storeFinalized` |
+| 5 | `DisposeFailed` | Error | `exceptionType`, `exceptionMessage`, `stagedRows`, `stagedBytes`, `storeFaulted`, `storeReleased`, `releaseExceptionType`, `releaseExceptionMessage` |
+| 6 | `ExportBackpressure` | Warning | `operation`, `context`, `reason`, `batchRows`, `batchBytes`, `stagedRows`, `stagedBytes` |
+
+Failure behavior and terminal policy:
+
+- **Export failures and backpressure:** a materialization, staging, or flush exception in `Export`
+  returns `ExportResult.Failure` and records operation `Export`/context `stage-or-flush-failed`.
+  It emits `OperationFailed` unless the store already recorded and emitted the same exception (for
+  example a failed batch append emits one store `FlushFailed` event and a `CleanupFailed` event on
+  rollback failure). A failed batch append rolls staging back and records a store `LastFailure`
+  (`StageAndMaybeFlush`/`batch-append-failed`) before rethrowing. A capacity rejection returns
+  `ExportResult.Failure` and records operation `Export`/context `backpressure` with a clear reason;
+  it emits `ExportBackpressure` with the reason plus batch/staged row and byte counts. Repeated
+  backpressure events are not throttled (the reader/export cadence bounds them).
+- **Final flush failure outside `Dispose`:** `TryFlush`/`TryFlushAndDispose` capture the original
+  timeout or DuckDB/I/O exception (operation and context) in `FlushTimedOut`/`FlushFailed`; staged
+  rows remain intact and `TryFlushAndDispose` returns `false` with `completed = false`, leaving the
+  store open so a later `ForceFlush` (while the store is not finalized) or `Dispose()` can retry;
+  repeated public `Shutdown` is a no-op returning `false` per OpenTelemetry's one-shot
+  `BaseExporter<T>.Shutdown` contract. Exporter lifecycle failures
+  also emit `OperationFailed` with the exporter operation (`ForceFlush`, `Shutdown`, or `Dispose`);
+  the event's staged counters are read through non-blocking snapshots so a lifecycle-lock timeout
+  never waits for a store gate held by another thread.
+- **`Dispose` terminal policy:** `Dispose()` runs one infinite-deadline finalization attempt. If that
+  final flush still fails (disk full, I/O error, or a faulted store), the failure is recorded and
+  surfaced via `OperationFailed` and `DisposeFailed`, background maintenance is stopped, and the
+  store/connection is released (disposed) instead of being left silently stranded. Because `Dispose`
+  cannot be retried, unflushed staged rows are explicitly abandoned after the failure is recorded;
+  `DisposeFailed` reports the abandoned `stagedRows`/`stagedBytes` and `storeReleased = true` (with
+  any release exception in `releaseExceptionType`/`releaseExceptionMessage`). The store is marked
+  finalized with the final flush failed so subsequent flush/shutdown calls report failure.
+  Under the lifecycle lock the policy first re-checks finalization: if another thread already
+  finalized successfully (`storeFinalized && finalFlushSucceeded`), it returns without changing
+  flags, closing/disposing the store again, or emitting `DisposeFailed`. It closes staging
+  acceptance and snapshots counts atomically; if no staged rows remain and the store is not faulted
+  after that close (for example a concurrent `ForceFlush` published all remaining rows after this
+  thread's failed attempt), finalization is treated as successful (`storeFinalized = true`,
+  `finalFlushSucceeded = true`) and resources are released without emitting `DisposeFailed` unless
+  the release itself fails (reported with zero abandoned rows). Otherwise the staged rows are
+  abandoned and `DisposeFailed` is emitted as described above.
+- **Salvage cleanup failure:** if rollback deletion leaves a final file visible and the salvage
+  `DELETE` cleanup fails, the original publish/truncate failure is rethrown as the primary error,
+  `CleanupFailed` reports both the primary and cleanup exceptions plus the retained partition/row
+  counts, and the store becomes faulted as described above. `TryFlushAndDispose` on an already
+  faulted store throws the recorded primary exception without flushing or disposing (`completed`
+  stays `false`); the exporter turns that into `false` for shutdown and releases the store through
+  the `Dispose` terminal policy.
 
 ## Analyzers
 
@@ -362,6 +425,34 @@ The repo uses the .NET SDK's built-in NetAnalyzers plus these development-only (
 
 `Microsoft.CodeAnalysis.NetAnalyzers` and `Microsoft.VisualStudio.Threading.Analyzers` are intentionally not referenced: the SDK already supplies NetAnalyzers, and the Visual Studio threading rules target JTF/UI-thread code rather than this library.
 
+## Sample application
+
+`samples/MetricsDuck.Sample` is a small ASP.NET Core order service that exports through `AddDuckDbExporter` using Delta temporality. It defines an order counter, an in-flight up/down counter, an explicit-bucket payment-duration histogram, an observable gauge, and a deliberately high-cardinality `sample.catalog.views` counter (cardinality limit 5) so the output demonstrates `is_overflow` rows. OpenTelemetry .NET exemplars are enabled with `TraceBased` filtering, so exemplar rows carry real trace and span ids from the ASP.NET Core request Activity. Reader settings are shortened for demos: export every 2 s and flush staged rows at 5 s.
+
+```powershell
+# Terminal 1: producer + built-in traffic simulator (writes App_Data/metrics under the current directory)
+dotnet run --project samples/MetricsDuck.Sample -- --simulate
+
+# Terminal 2: inspect the Parquet dataset with its own read-only DuckDB connection
+dotnet run --project samples/MetricsDuck.Sample -- --dump
+```
+
+Without `--simulate`, the service still records real ASP.NET Core and custom metrics when you call its endpoints:
+
+```text
+GET  /health
+GET  /orders/{id}
+POST /orders          {"channel":"web","itemId":42,"amount":19.95}
+```
+
+Options:
+
+- `--simulate` registers a hosted service that sends a mix of valid, rejected, and slow requests to the service itself, so all tables fill without an external load generator.
+- `--data-dir <path>` overrides the output directory for both the service and `--dump` (default: `App_Data/metrics` under the current directory).
+- `--dump` opens an in-memory DuckDB connection, scans `read_parquet(..., hive_partitioning = true)` for `otel_metric_points`, `otel_histograms`, and `otel_exemplars`, and prints columns, file/row counts, rows by `metric_name`, sample rows, overflow-point count, and exemplar rows with `trace_id`. It works while the producer is running.
+
+The sample targets `net11.0`; the library itself targets `net10.0` and `net11.0`.
+
 ## Build and test
 
 ```powershell
@@ -370,4 +461,8 @@ dotnet test tests/MetricsDuck.Tests/MetricsDuck.Tests.csproj -f net11.0
 dotnet test tests/MetricsDuck.Tests/MetricsDuck.Tests.csproj -f net10.0
 ```
 
-The test suite exercises scalar/counter/gauge export and schema creation, explicit histograms with `N+1` buckets and optional min/max, exponential histograms, exemplars and cardinality overflow, age/row/byte flush triggers (including empty-batch age flushes), concurrent `Export` + `ForceFlush`, atomic flush/dispose under concurrent staging, bounded flush/dispose timeouts, cross-connection `read_parquet(..., hive_partitioning = true)` queries, backpressure, compaction, interrupted-compaction recovery, non-recompaction of compacted outputs, maintenance cancellation, background maintenance, retention cleanup, and the README SQL queries.
+The test suite exercises scalar/counter/gauge export and schema creation, explicit histograms with `N+1` buckets and optional min/max, exponential histograms, exemplars and cardinality overflow, age/row/byte flush triggers (including empty-batch age flushes), concurrent `Export` + `ForceFlush`, atomic flush/dispose under concurrent staging, bounded flush/dispose timeouts that do not wait on store-gate diagnostics, publish rollback salvage, truncate-failure rollback, transactional batch close/creation failure rollback and rollback-failure faulting, salvage cleanup-failure faulting/no-republish, final-flush failure diagnostics and `Dispose` terminal policy including late-policy races with successful finalization or `ForceFlush` recovery, export failure/backpressure event diagnostics, per-partition batch-delta merging and first-staged-at preservation, cross-connection `read_parquet(..., hive_partitioning = true)` queries, compaction, interrupted-compaction recovery, non-recompaction of compacted outputs, maintenance cancellation, background maintenance, retention cleanup, and the README SQL queries.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

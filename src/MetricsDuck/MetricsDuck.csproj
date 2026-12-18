@@ -14,6 +14,9 @@
     <Description>OpenTelemetry metric exporter that stages metrics in embedded DuckDB and writes immutable, hive-partitioned Parquet files.</Description>
     <PackageTags>opentelemetry;metrics;duckdb;parquet</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/nicknad/metrics-duck</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
   </PropertyGroup>
 
   <ItemGroup>
@@ -23,6 +26,7 @@
 
   <ItemGroup>
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\LICENSE" Pack="true" PackagePath="\" />
   </ItemGroup>
 
   <ItemGroup>

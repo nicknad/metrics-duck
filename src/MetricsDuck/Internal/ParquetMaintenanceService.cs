@@ -19,8 +19,10 @@ internal sealed class ParquetMaintenanceService : IDisposable
     private readonly DuckDbMetricExporterOptions options;
     private readonly string dataDirectory;
     private readonly object fileGate;
-    private readonly Lock lifecycleGate = new();
-    private readonly Lock passGate = new();
+#pragma warning disable MA0158 // Monitor object locks are used so Coyote can rewrite maintenance lifecycle locks cooperatively during validation.
+    private readonly object lifecycleGate = new();
+    private readonly object passGate = new();
+#pragma warning restore MA0158
     private CancellationTokenSource? loopCancellation;
     private Task? loopTask;
     private bool started;
@@ -213,7 +215,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
         using var timer = new PeriodicTimer(this.options.CompactionInterval);
         try
         {
-            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            while (await timer.WaitForNextTickAsync(cancellationToken).AsTask().ConfigureAwait(false))
             {
                 this.SafeRun(() => this.RunOnce(DateTimeOffset.UtcNow, cancellationToken));
             }
@@ -633,7 +635,8 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
             var expectedRows = DuckDbSql.ExecuteScalarInt64(
                 connection,
-                $"SELECT COUNT(*) FROM read_parquet({sourceList}, union_by_name = true);");
+                $"SELECT COUNT(*) FROM read_parquet({sourceList}, union_by_name = true);",
+                cancellationToken);
 
             if (expectedRows <= 0 || cancellationToken.IsCancellationRequested)
             {
@@ -643,7 +646,8 @@ internal sealed class ParquetMaintenanceService : IDisposable
             // The DuckDB read, rewrite, and verification run outside fileGate so exports can flush.
             DuckDbSql.Execute(
                 connection,
-                $"COPY (SELECT * FROM read_parquet({sourceList}, union_by_name = true)) TO {DuckDbSql.PathLiteral(tempPath)} (FORMAT PARQUET, COMPRESSION ZSTD);");
+                $"COPY (SELECT * FROM read_parquet({sourceList}, union_by_name = true)) TO {DuckDbSql.PathLiteral(tempPath)} (FORMAT PARQUET, COMPRESSION ZSTD);",
+                cancellationToken);
 
             if (cancellationToken.IsCancellationRequested)
             {
@@ -653,7 +657,8 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
             var actualRows = DuckDbSql.ExecuteScalarInt64(
                 connection,
-                $"SELECT COUNT(*) FROM read_parquet({DuckDbSql.PathLiteral(tempPath)});");
+                $"SELECT COUNT(*) FROM read_parquet({DuckDbSql.PathLiteral(tempPath)});",
+                cancellationToken);
 
             if (actualRows <= 0 || actualRows != expectedRows)
             {
@@ -672,6 +677,13 @@ internal sealed class ParquetMaintenanceService : IDisposable
                 // Once retirement starts, finish publication so readers never lose the group.
                 return PublishCompactedFileLocked(group, finalPath, tempPath, trashRoot, groupTrashDirectory);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutdown requested during the DuckDB count/COPY/verification. Leave sources untouched
+            // and remove the unpublished temp file.
+            TryDeleteFile(tempPath);
+            return false;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DuckDBException or InvalidOperationException)
         {

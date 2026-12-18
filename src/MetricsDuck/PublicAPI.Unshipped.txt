@@ -1,6 +1,5 @@
 #nullable enable
 MetricsDuck.DuckDbMetricExporter
-MetricsDuck.DuckDbMetricExporter.DataDirectory.get -> string!
 MetricsDuck.DuckDbMetricExporter.DuckDbMetricExporter(MetricsDuck.DuckDbMetricExporterOptions! options) -> void
 MetricsDuck.DuckDbMetricExporterExtensions
 MetricsDuck.DuckDbMetricExporterOptions

@@ -1,9 +1,41 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Tracing;
 using DuckDB.NET.Data;
 using OpenTelemetry;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 
 namespace MetricsDuck.Tests;
+
+internal sealed record CapturedEvent(string Name, IReadOnlyDictionary<string, object?> Payload);
+
+internal sealed class RecordingEventListener : EventListener
+{
+    private readonly ConcurrentQueue<CapturedEvent> events = new();
+
+    public RecordingEventListener()
+    {
+        this.EnableEvents(MetricsDuck.Internal.MetricsDuckEventSource.Log, EventLevel.Warning, EventKeywords.All);
+    }
+
+    public IReadOnlyList<CapturedEvent> Events => this.events.ToArray();
+
+    protected override void OnEventWritten(EventWrittenEventArgs eventData)
+    {
+        if (eventData.EventName is null || eventData.PayloadNames is null || eventData.Payload is null)
+        {
+            return;
+        }
+
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+        for (var i = 0; i < eventData.PayloadNames.Count && i < eventData.Payload.Count; i++)
+        {
+            payload[eventData.PayloadNames[i]] = eventData.Payload[i];
+        }
+
+        this.events.Enqueue(new CapturedEvent(eventData.EventName, payload));
+    }
+}
 
 internal sealed class TempDirectory : IDisposable
 {

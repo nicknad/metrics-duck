@@ -15,18 +15,75 @@ internal static class DuckDbSql
         return $"TIMESTAMPTZ '{utc}+00'";
     }
 
-    public static void Execute(DuckDBConnection connection, string sql)
+    public static void Execute(DuckDBConnection connection, string sql, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         using var command = connection.CreateCommand();
         command.CommandText = sql;
-        command.ExecuteNonQuery();
+        using var registration = RegisterCancellation(command, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            command.ExecuteNonQuery();
+        }
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The DuckDB operation was canceled.", ex, cancellationToken);
+        }
+        catch (DuckDBException ex) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The DuckDB operation was canceled.", ex, cancellationToken);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
-    public static long ExecuteScalarInt64(DuckDBConnection connection, string sql)
+    public static long ExecuteScalarInt64(DuckDBConnection connection, string sql, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         using var command = connection.CreateCommand();
         command.CommandText = sql;
-        var result = command.ExecuteScalar();
+        using var registration = RegisterCancellation(command, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        object? result;
+        try
+        {
+            result = command.ExecuteScalar();
+        }
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The DuckDB operation was canceled.", ex, cancellationToken);
+        }
+        catch (DuckDBException ex) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The DuckDB operation was canceled.", ex, cancellationToken);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
         return result is null or DBNull ? 0 : Convert.ToInt64(result, CultureInfo.InvariantCulture);
+    }
+
+    private static CancellationTokenRegistration RegisterCancellation(DuckDBCommand command, CancellationToken cancellationToken)
+    {
+        if (!cancellationToken.CanBeCanceled)
+        {
+            return default;
+        }
+
+        return cancellationToken.Register(
+            static state =>
+            {
+                try
+                {
+                    ((DuckDBCommand)state!).Cancel();
+                }
+                catch
+                {
+                    // Interrupt is best-effort if the native command has already completed or been disposed.
+                }
+            },
+            command);
     }
 }
