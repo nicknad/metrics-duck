@@ -21,6 +21,11 @@ public static class MetricsDuckSchema
     public const string SchemaFileName = ".metricsduck.schema.json";
 
     /// <summary>
+    /// The name of the exclusive writer lock file stored at the dataset root.
+    /// </summary>
+    public const string WriterLockFileName = ".metricsduck.writer.lock";
+
+    /// <summary>
     /// Table directory and Parquet table names.
     /// </summary>
     public static class Tables

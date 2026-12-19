@@ -26,6 +26,7 @@ const MetricsDuck.MetricsDuckSchema.Columns.TraceId = "trace_id" -> string!
 const MetricsDuck.MetricsDuckSchema.Columns.TsUtc = "ts_utc" -> string!
 const MetricsDuck.MetricsDuckSchema.Columns.ValueDouble = "value_double" -> string!
 const MetricsDuck.MetricsDuckSchema.SchemaFileName = ".metricsduck.schema.json" -> string!
+const MetricsDuck.MetricsDuckSchema.WriterLockFileName = ".metricsduck.writer.lock" -> string!
 const MetricsDuck.MetricsDuckSchema.SchemaVersion = 1 -> int
 const MetricsDuck.MetricsDuckSchema.Tables.Exemplars = "otel_exemplars" -> string!
 const MetricsDuck.MetricsDuckSchema.Tables.Histograms = "otel_histograms" -> string!

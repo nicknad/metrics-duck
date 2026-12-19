@@ -54,6 +54,7 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
     private readonly DuckDbMetricStore store;
     private readonly ParquetMaintenanceService maintenance;
     private readonly ILogger logger;
+    private readonly DataDirectoryWriterLock writerLock;
     private FailureInfo? lastFailure;
     private FailureInfo? lastSecondaryFailure;
     private bool disposed;
@@ -67,6 +68,10 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
     /// <param name="options">Exporter options. The options are validated and must specify a data directory.</param>
     /// <exception cref="ArgumentNullException"><paramref name="options"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException">The options are invalid.</exception>
+    /// <exception cref="IOException">
+    /// The data directory is already locked by another active exporter/writer, or the directory cannot
+    /// be created or written.
+    /// </exception>
     public DuckDbMetricExporter(DuckDbMetricExporterOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -75,15 +80,40 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
 
         this.options = snapshot;
         this.logger = snapshot.LoggerFactory?.CreateLogger("MetricsDuck") ?? NullLogger.Instance;
-        this.store = new DuckDbMetricStore(snapshot, this.logger);
+        var dataDirectory = Path.GetFullPath(snapshot.DataDirectory);
+        var acquiredWriterLock = DataDirectoryWriterLock.Acquire(dataDirectory);
+        DuckDbMetricStore? newStore = null;
+        ParquetMaintenanceService? newMaintenance = null;
         try
         {
-            this.maintenance = new ParquetMaintenanceService(snapshot, this.store.FileGate, this.logger);
-            this.maintenance.Start();
+            newStore = new DuckDbMetricStore(snapshot, this.logger, acquiredWriterLock);
+            newMaintenance = new ParquetMaintenanceService(snapshot, newStore.FileGate, this.logger);
+            newMaintenance.Start();
+            this.store = newStore;
+            this.maintenance = newMaintenance;
+            this.writerLock = acquiredWriterLock;
         }
         catch
         {
-            this.store.Dispose();
+            try
+            {
+                newMaintenance?.Dispose();
+            }
+            catch
+            {
+                // Preserve the constructor failure.
+            }
+
+            try
+            {
+                newStore?.Dispose();
+            }
+            catch
+            {
+                // Preserve the constructor failure.
+            }
+
+            acquiredWriterLock.Dispose();
             throw;
         }
     }
@@ -122,7 +152,7 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
     /// <returns>The current exporter status.</returns>
     public DuckDbMetricExporterStatus GetStatus()
     {
-        var failure = this.LastFailure ?? this.store.LastFailure;
+        var failure = LatestFailure(this.LastFailure, this.store.LastFailure, this.maintenance.LastFailure);
         return new DuckDbMetricExporterStatus(
             this.store.StagedRowCountSnapshot,
             this.store.StagedBytesSnapshot,
@@ -130,6 +160,22 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
             Volatile.Read(ref this.storeFinalized),
             Volatile.Read(ref this.finalFlushSucceeded),
             failure?.ToPublic());
+    }
+
+    private static FailureInfo? LatestFailure(FailureInfo? first, FailureInfo? second, FailureInfo? third)
+    {
+        var latest = first;
+        if (second is not null && (latest is null || second.OccurredAtUtc > latest.OccurredAtUtc))
+        {
+            latest = second;
+        }
+
+        if (third is not null && (latest is null || third.OccurredAtUtc > latest.OccurredAtUtc))
+        {
+            latest = third;
+        }
+
+        return latest;
     }
 
     /// <summary>
@@ -146,13 +192,17 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
 
         try
         {
-            var report = this.maintenance.RunOnce(DateTimeOffset.UtcNow, cancellationToken);
+            var report = this.maintenance.RunManualOnce(DateTimeOffset.UtcNow, cancellationToken);
             return new DuckDbMetricMaintenanceResult(
                 report.CompactedGroups,
                 report.RemovedPartitions,
                 report.RestoredFragments,
-                cancellationToken.IsCancellationRequested,
-                Error: null);
+                report.Canceled || cancellationToken.IsCancellationRequested,
+                report.Failure?.ToPublic());
+        }
+        catch (ObjectDisposedException)
+        {
+            throw;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -160,13 +210,13 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
         }
         catch (Exception ex)
         {
-            this.RecordFailure("RunMaintenanceOnce", "maintenance-failed", ex, emitEvent: true);
+            var failure = this.RecordFailure("RunMaintenanceOnce", "maintenance-failed", ex, emitEvent: true);
             return new DuckDbMetricMaintenanceResult(
                 0,
                 0,
                 0,
                 cancellationToken.IsCancellationRequested,
-                this.LastFailure?.ToPublic());
+                failure.ToPublic());
         }
     }
 
@@ -329,6 +379,12 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
                         new TimeoutException("Timed out waiting for background maintenance to stop."),
                         emitEvent: true);
                 }
+                else
+                {
+                    // Keep the writer lock until background maintenance has fully stopped so a
+                    // replacement writer cannot race an in-flight compaction or retention pass.
+                    this.writerLock.Dispose();
+                }
 
                 return this.finalFlushSucceeded && maintenanceStopped;
             }
@@ -420,6 +476,16 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
                 Volatile.Write(ref this.lastSecondaryFailure, FailureInfo.Create("Dispose", "store-release-failed", ex));
             }
 
+            try
+            {
+                this.writerLock.Dispose();
+            }
+            catch (Exception ex)
+            {
+                releaseError ??= ex;
+                Volatile.Write(ref this.lastSecondaryFailure, FailureInfo.Create("Dispose", "writer-lock-release-failed", ex));
+            }
+
             if (!recoveredByConcurrentFlush || releaseError is not null)
             {
                 var storeReleased = this.store.IsDisposed;
@@ -500,9 +566,10 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
         return "staging has insufficient capacity for the incoming batch";
     }
 
-    private void RecordFailure(string operation, string context, Exception exception, bool emitEvent)
+    private FailureInfo RecordFailure(string operation, string context, Exception exception, bool emitEvent)
     {
-        Volatile.Write(ref this.lastFailure, FailureInfo.Create(operation, context, exception));
+        var failure = FailureInfo.Create(operation, context, exception);
+        Volatile.Write(ref this.lastFailure, failure);
         if (emitEvent)
         {
             // Reads must not take store.gate: lifecycle-lock timeouts reach here while another thread
@@ -530,5 +597,7 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
                 stagedBytes,
                 finalized);
         }
+
+        return failure;
     }
 }

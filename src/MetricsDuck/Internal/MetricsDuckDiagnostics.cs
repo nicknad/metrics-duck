@@ -156,4 +156,17 @@ internal sealed class MetricsDuckEventSource : EventSource
     {
         this.WriteEvent(6, operation, context, reason, batchRows, batchBytes, stagedRows, stagedBytes);
     }
+
+    [Event(
+        7,
+        Level = EventLevel.Error,
+        Message = "MetricsDuck maintenance failed: operation={0} context={1} exception={2}: {3}")]
+    public void MaintenanceFailed(
+        string operation,
+        string context,
+        string exceptionType,
+        string exceptionMessage)
+    {
+        this.WriteEvent(7, operation, context, exceptionType, exceptionMessage);
+    }
 }

@@ -73,6 +73,34 @@ public sealed class SchemaContractTests
     }
 
     [Fact]
+    public void Exporter_RejectsUnmarkedNonEmptyDataset()
+    {
+        using var temp = new TempDirectory();
+        var partition = Path.Combine(temp.Path, MetricsDuckSchema.Tables.MetricPoints, "date=2026-12-18", "hour=8");
+        Directory.CreateDirectory(partition);
+        File.WriteAllText(Path.Combine(partition, "part-old.parquet"), "dummy");
+
+        var options = new DuckDbMetricExporterOptions
+        {
+            DataDirectory = temp.Path,
+            EnableBackgroundMaintenance = false,
+        };
+
+        var failure = Assert.Throws<InvalidDataException>(() =>
+        {
+#pragma warning disable IDISP004 // Construction is expected to throw before returning a disposable instance.
+            _ = new DuckDbMetricExporter(options);
+#pragma warning restore IDISP004
+        });
+        Assert.Contains("Unmarked legacy datasets", failure.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(Path.Combine(temp.Path, MetricsDuckSchema.SchemaFileName)));
+
+        TestDb.WriteSchemaMarker(temp.Path);
+        using var exporter = new DuckDbMetricExporter(options);
+        Assert.True(File.Exists(Path.Combine(temp.Path, MetricsDuckSchema.SchemaFileName)));
+    }
+
+    [Fact]
     public void Exporter_RejectsUnsupportedOrInvalidSchemaMarker()
     {
         using var temp = new TempDirectory();
@@ -107,6 +135,7 @@ public sealed class SchemaContractTests
     {
         Assert.Equal(1, MetricsDuckSchema.SchemaVersion);
         Assert.Equal(".metricsduck.schema.json", MetricsDuckSchema.SchemaFileName);
+        Assert.Equal(".metricsduck.writer.lock", MetricsDuckSchema.WriterLockFileName);
         Assert.Equal("otel_metric_points", MetricsDuckSchema.Tables.MetricPoints);
         Assert.Equal("otel_histograms", MetricsDuckSchema.Tables.Histograms);
         Assert.Equal("otel_exemplars", MetricsDuckSchema.Tables.Exemplars);

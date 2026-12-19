@@ -28,6 +28,7 @@ internal sealed class DuckDbMetricStore : IDisposable
     private readonly string dataDirectory;
     private readonly DuckDBConnection connection;
     private readonly ILogger logger;
+    private readonly DataDirectoryWriterLock? ownedWriterLock;
     private readonly Dictionary<PartitionKey, StagedPartitionTally> stagedPartitions = [];
     private Appenders? appenders;
     private bool disposed;
@@ -40,7 +41,10 @@ internal sealed class DuckDbMetricStore : IDisposable
     private long stagedBytes;
     private DateTimeOffset? firstStagedAt;
 
-    public DuckDbMetricStore(DuckDbMetricExporterOptions options, ILogger? logger = null)
+    public DuckDbMetricStore(
+        DuckDbMetricExporterOptions options,
+        ILogger? logger = null,
+        DataDirectoryWriterLock? writerLock = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
@@ -49,17 +53,26 @@ internal sealed class DuckDbMetricStore : IDisposable
         this.logger = logger ?? NullLogger.Instance;
         this.dataDirectory = Path.GetFullPath(options.DataDirectory);
         Directory.CreateDirectory(this.dataDirectory);
-        DatasetSchema.EnsureVersion(this.dataDirectory);
-
-        this.connection = new DuckDBConnection("Data Source=:memory:");
+        this.ownedWriterLock = writerLock is null ? DataDirectoryWriterLock.Acquire(this.dataDirectory) : null;
         try
         {
-            this.connection.Open();
-            DuckDbSql.Execute(this.connection, BuildSchemaSql(includeExemplars: options.IncludeExemplars));
+            DatasetSchema.EnsureVersion(this.dataDirectory);
+
+            this.connection = new DuckDBConnection("Data Source=:memory:");
+            try
+            {
+                this.connection.Open();
+                DuckDbSql.Execute(this.connection, BuildSchemaSql(includeExemplars: options.IncludeExemplars));
+            }
+            catch
+            {
+                this.connection.Dispose();
+                throw;
+            }
         }
         catch
         {
-            this.connection.Dispose();
+            this.ownedWriterLock?.Dispose();
             throw;
         }
     }
@@ -317,6 +330,10 @@ internal sealed class DuckDbMetricStore : IDisposable
                 success = false;
                 this.RecordFailureLocked("TryFlushAndDispose", "connection-dispose-failed", ex, isTimeout: false);
             }
+            finally
+            {
+                this.ownedWriterLock?.Dispose();
+            }
 
             completed = true;
             return success;
@@ -353,7 +370,14 @@ internal sealed class DuckDbMetricStore : IDisposable
 
             this.disposed = true;
             this.DiscardAppendersLocked();
-            this.connection.Dispose();
+            try
+            {
+                this.connection.Dispose();
+            }
+            finally
+            {
+                this.ownedWriterLock?.Dispose();
+            }
         }
     }
 

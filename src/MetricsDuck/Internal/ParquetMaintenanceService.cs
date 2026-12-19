@@ -22,15 +22,19 @@ internal sealed class ParquetMaintenanceService : IDisposable
     private readonly string dataDirectory;
     private readonly object fileGate;
     private readonly ILogger logger;
+    private readonly SemaphoreSlim passGate = new(1, 1);
+    private readonly CancellationTokenSource stopCancellation = new();
 #pragma warning disable MA0158 // Monitor object locks are used so Coyote can rewrite maintenance lifecycle locks cooperatively during validation.
     private readonly object lifecycleGate = new();
-    private readonly object passGate = new();
 #pragma warning restore MA0158
     private CancellationTokenSource? loopCancellation;
     private Task? loopTask;
+    private int activePasses;
+    private int disposeState;
     private bool started;
     private bool stopRequested;
     private Exception? lastError;
+    private FailureInfo? lastFailure;
 
     public ParquetMaintenanceService(DuckDbMetricExporterOptions options, object fileGate, ILogger? logger = null)
     {
@@ -45,6 +49,8 @@ internal sealed class ParquetMaintenanceService : IDisposable
     }
 
     internal Exception? LastError => Volatile.Read(ref this.lastError);
+
+    internal FailureInfo? LastFailure => Volatile.Read(ref this.lastFailure);
 
     public void Start()
     {
@@ -88,87 +94,155 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
     internal MaintenanceReport RunOnce(DateTimeOffset now, CancellationToken cancellationToken)
     {
-        lock (this.passGate)
+        return this.RunPass(now, cancellationToken, rejectIfStopping: false);
+    }
+
+    internal MaintenanceReport RunManualOnce(DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        return this.RunPass(now, cancellationToken, rejectIfStopping: true);
+    }
+
+    private MaintenanceReport RunPass(DateTimeOffset now, CancellationToken cancellationToken, bool rejectIfStopping)
+    {
+        CancellationToken stopToken;
+        lock (this.lifecycleGate)
         {
-            var utcNow = now.ToUniversalTime();
-            var report = new MaintenanceReport();
-            if (cancellationToken.IsCancellationRequested)
+            if (rejectIfStopping && this.stopRequested)
             {
+                throw new ObjectDisposedException(nameof(ParquetMaintenanceService), "The exporter has been shut down or disposed.");
+            }
+
+            this.activePasses++;
+            stopToken = this.stopCancellation.Token;
+        }
+
+        try
+        {
+            var report = new MaintenanceReport();
+            using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopToken);
+            var linkedToken = linkedCancellation.Token;
+            try
+            {
+                this.passGate.Wait(linkedToken);
+            }
+            catch (OperationCanceledException)
+            {
+                report.Canceled = true;
                 return report;
             }
 
-            lock (this.fileGate)
+            try
             {
-                this.EnforceRetentionLocked(utcNow, report, cancellationToken);
-                if (!cancellationToken.IsCancellationRequested)
+                if (linkedToken.IsCancellationRequested)
                 {
-                    this.RecoverOrphansLocked(report);
+                    report.Canceled = true;
+                    return report;
+                }
+
+                var utcNow = now.ToUniversalTime();
+                if (!this.TryEnterFileGate(linkedToken))
+                {
+                    report.Canceled = true;
+                    return report;
+                }
+
+                try
+                {
+                    this.EnforceRetentionLocked(utcNow, report, linkedToken);
+                    if (!linkedToken.IsCancellationRequested)
+                    {
+                        this.RecoverOrphansLocked(report);
+                    }
+                }
+                finally
+                {
+                    Monitor.Exit(this.fileGate);
+                }
+
+                if (!linkedToken.IsCancellationRequested)
+                {
+                    // Compaction performs its DuckDB reads/rewrites outside fileGate.
+                    this.CompactAll(utcNow, report, linkedToken);
+                }
+
+                if (linkedToken.IsCancellationRequested)
+                {
+                    report.Canceled = true;
+                }
+
+                return report;
+            }
+            finally
+            {
+                this.passGate.Release();
+            }
+        }
+        finally
+        {
+            lock (this.lifecycleGate)
+            {
+                this.activePasses--;
+                if (this.activePasses == 0)
+                {
+                    Monitor.PulseAll(this.lifecycleGate);
                 }
             }
-
-            if (!cancellationToken.IsCancellationRequested)
-            {
-                // Compaction performs its DuckDB reads/rewrites outside fileGate.
-                this.CompactAll(utcNow, report, cancellationToken);
-            }
-
-            return report;
         }
     }
 
     /// <summary>
-    /// Requests background maintenance to stop without waiting for an in-flight compaction group.
+    /// Requests background and manual maintenance to stop without waiting for an in-flight pass.
     /// </summary>
     public void RequestStop()
     {
         lock (this.lifecycleGate)
         {
             this.stopRequested = true;
-            try
-            {
-                this.loopCancellation?.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
+            CancelIgnoringDisposed(this.loopCancellation);
+            CancelIgnoringDisposed(this.stopCancellation);
         }
     }
 
     /// <summary>
-    /// Waits at most <paramref name="timeoutMilliseconds"/> for the background maintenance task to stop.
+    /// Waits at most <paramref name="timeoutMilliseconds"/> for the background loop and every
+    /// active maintenance pass to stop.
     /// </summary>
     public bool WaitForStop(int timeoutMilliseconds)
     {
+        var deadline = Deadline.FromTimeoutMilliseconds(timeoutMilliseconds);
         Task? task;
         lock (this.lifecycleGate)
         {
             task = this.loopTask;
-            if (task is null)
+            if (task is null || task.IsCompleted)
             {
-                this.DisposeCompletedLoopLocked();
-                return true;
-            }
+                if (task is not null)
+                {
+                    this.DisposeCompletedLoopLocked();
+                }
 
-            if (task.IsCompleted)
-            {
-                this.DisposeCompletedLoopLocked();
-                return true;
+                task = null;
             }
         }
 
-        bool completed;
-        try
+        if (task is not null)
         {
-            completed = task.Wait(timeoutMilliseconds);
-        }
-        catch (AggregateException)
-        {
-            // The loop catches its own failures; a faulted task has stopped.
-            completed = true;
-        }
+            bool completed;
+            try
+            {
+                completed = task.Wait(deadline.RemainingMilliseconds);
+            }
+            catch (AggregateException)
+            {
+                // The loop catches its own failures; a faulted task has stopped.
+                completed = true;
+            }
 
-        if (completed)
-        {
+            if (!completed)
+            {
+                return false;
+            }
+
             lock (this.lifecycleGate)
             {
                 if (ReferenceEquals(this.loopTask, task))
@@ -178,11 +252,30 @@ internal sealed class ParquetMaintenanceService : IDisposable
             }
         }
 
-        return completed;
+        lock (this.lifecycleGate)
+        {
+            while (this.activePasses > 0)
+            {
+                var remaining = deadline.RemainingMilliseconds;
+                if (remaining == 0)
+                {
+                    return false;
+                }
+
+                Monitor.Wait(this.lifecycleGate, remaining);
+            }
+
+            return true;
+        }
     }
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref this.disposeState, 1) != 0)
+        {
+            return;
+        }
+
         this.RequestStop();
         try
         {
@@ -190,13 +283,14 @@ internal sealed class ParquetMaintenanceService : IDisposable
         }
         catch (Exception ex)
         {
-            this.lastError = ex;
+            this.RecordFailure(null, "Maintenance", "dispose-failed", ex);
         }
     }
 
     private void RunStartupCleanup()
     {
-        lock (this.passGate)
+        this.passGate.Wait();
+        try
         {
             var report = new MaintenanceReport();
             lock (this.fileGate)
@@ -204,6 +298,21 @@ internal sealed class ParquetMaintenanceService : IDisposable
                 this.EnforceRetentionLocked(DateTimeOffset.UtcNow, report, CancellationToken.None);
                 this.RecoverOrphansLocked(report);
             }
+        }
+        finally
+        {
+            this.passGate.Release();
+        }
+    }
+
+    private static void CancelIgnoringDisposed(CancellationTokenSource? cancellation)
+    {
+        try
+        {
+            cancellation?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
@@ -242,9 +351,45 @@ internal sealed class ParquetMaintenanceService : IDisposable
         catch (Exception ex)
         {
             // Maintenance is best-effort and must never take down the host loop.
-            this.lastError = ex;
-            this.logger.LogError(ex, "MetricsDuck background maintenance failed.");
+            this.RecordFailure(null, "Maintenance", "background-pass-failed", ex);
         }
+    }
+
+    private void RecordFailure(MaintenanceReport? report, string operation, string context, Exception exception)
+    {
+        var failure = FailureInfo.Create(operation, context, exception);
+        Volatile.Write(ref this.lastError, exception);
+        Volatile.Write(ref this.lastFailure, failure);
+        if (report is not null && report.Failure is null)
+        {
+            report.Failure = failure;
+        }
+
+        MetricsDuckEventSource.Log.MaintenanceFailed(
+            operation,
+            context,
+            FailureInfo.TypeName(exception),
+            exception.Message);
+        this.logger.LogError(
+            exception,
+            "MetricsDuck maintenance failed: operation={Operation} context={Context} exceptionType={ExceptionType} message={ExceptionMessage}",
+            operation,
+            context,
+            FailureInfo.TypeName(exception),
+            exception.Message);
+    }
+
+    private bool TryEnterFileGate(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            if (Monitor.TryEnter(this.fileGate, 10))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void EnforceRetentionLocked(DateTimeOffset now, MaintenanceReport report, CancellationToken cancellationToken)
@@ -269,12 +414,14 @@ internal sealed class ParquetMaintenanceService : IDisposable
             {
                 dateDirectories = Directory.EnumerateDirectories(tableDirectory, "date=*", SearchOption.TopDirectoryOnly).ToArray();
             }
-            catch (IOException)
+            catch (IOException ex)
             {
+                this.RecordFailure(report, "Retention", "enumerate-failed", ex);
                 continue;
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException ex)
             {
+                this.RecordFailure(report, "Retention", "enumerate-failed", ex);
                 continue;
             }
 
@@ -306,12 +453,14 @@ internal sealed class ParquetMaintenanceService : IDisposable
                 catch (DirectoryNotFoundException)
                 {
                 }
-                catch (IOException)
+                catch (IOException ex)
                 {
                     // A reader may still hold a file open; the next maintenance pass retries.
+                    this.RecordFailure(report, "Retention", "delete-failed", ex);
                 }
-                catch (UnauthorizedAccessException)
+                catch (UnauthorizedAccessException ex)
                 {
+                    this.RecordFailure(report, "Retention", "delete-failed", ex);
                 }
             }
         }
@@ -335,11 +484,13 @@ internal sealed class ParquetMaintenanceService : IDisposable
                     TryDeleteFile(tempFile);
                 }
             }
-            catch (IOException)
+            catch (IOException ex)
             {
+                this.RecordFailure(report, "Recovery", "enumerate-temp-failed", ex);
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException ex)
             {
+                this.RecordFailure(report, "Recovery", "enumerate-temp-failed", ex);
             }
 
             string[] trashRoots;
@@ -347,12 +498,14 @@ internal sealed class ParquetMaintenanceService : IDisposable
             {
                 trashRoots = Directory.EnumerateDirectories(tableDirectory, TrashDirectoryName, SearchOption.AllDirectories).ToArray();
             }
-            catch (IOException)
+            catch (IOException ex)
             {
+                this.RecordFailure(report, "Recovery", "enumerate-trash-failed", ex);
                 continue;
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException ex)
             {
+                this.RecordFailure(report, "Recovery", "enumerate-trash-failed", ex);
                 continue;
             }
 
@@ -376,12 +529,14 @@ internal sealed class ParquetMaintenanceService : IDisposable
         {
             groupDirectories = Directory.EnumerateDirectories(trashRoot, "*", SearchOption.TopDirectoryOnly).ToArray();
         }
-        catch (IOException)
+        catch (IOException ex)
         {
+            this.RecordFailure(report, "Recovery", "enumerate-trash-group-failed", ex);
             return;
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException ex)
         {
+            this.RecordFailure(report, "Recovery", "enumerate-trash-group-failed", ex);
             return;
         }
 
@@ -418,11 +573,13 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
                 TryDeleteDirectory(groupDirectory);
             }
-            catch (IOException)
+            catch (IOException ex)
             {
+                this.RecordFailure(report, "Recovery", "restore-fragments-failed", ex);
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException ex)
             {
+                this.RecordFailure(report, "Recovery", "restore-fragments-failed", ex);
             }
         }
 
@@ -433,11 +590,13 @@ internal sealed class ParquetMaintenanceService : IDisposable
                 Directory.Delete(trashRoot);
             }
         }
-        catch (IOException)
+        catch (IOException ex)
         {
+            this.RecordFailure(report, "Recovery", "delete-trash-root-failed", ex);
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException ex)
         {
+            this.RecordFailure(report, "Recovery", "delete-trash-root-failed", ex);
         }
     }
 
@@ -457,7 +616,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
             }
 
             var byPartition = new Dictionary<string, List<FileInfo>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var file in EnumerateParquetFiles(tableDirectory))
+            foreach (var file in this.EnumerateParquetFiles(tableDirectory, report))
             {
                 try
                 {
@@ -476,11 +635,13 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
                     files.Add(info);
                 }
-                catch (IOException)
+                catch (IOException ex)
                 {
+                    this.RecordFailure(report, "Compaction", "inspect-file-failed", ex);
                 }
-                catch (UnauthorizedAccessException)
+                catch (UnauthorizedAccessException ex)
                 {
+                    this.RecordFailure(report, "Compaction", "inspect-file-failed", ex);
                 }
             }
 
@@ -539,11 +700,13 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
                 candidates.Add(file);
             }
-            catch (IOException)
+            catch (IOException ex)
             {
+                this.RecordFailure(report, "Compaction", "inspect-candidate-failed", ex);
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException ex)
             {
+                this.RecordFailure(report, "Compaction", "inspect-candidate-failed", ex);
             }
         }
 
@@ -594,7 +757,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
                 return;
             }
 
-            if (this.TryCompactGroup(partitionDirectory, group, cancellationToken))
+            if (this.TryCompactGroup(partitionDirectory, group, report, cancellationToken))
             {
                 report.CompactedGroups++;
             }
@@ -604,6 +767,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
     private bool TryCompactGroup(
         string partitionDirectory,
         List<FileInfo> group,
+        MaintenanceReport report,
         CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested)
@@ -611,12 +775,21 @@ internal sealed class ParquetMaintenanceService : IDisposable
             return false;
         }
 
-        lock (this.fileGate)
+        if (!this.TryEnterFileGate(cancellationToken))
+        {
+            return false;
+        }
+
+        try
         {
             if (cancellationToken.IsCancellationRequested || !SourcesUnchanged(group))
             {
                 return false;
             }
+        }
+        finally
+        {
+            Monitor.Exit(this.fileGate);
         }
 
         var now = DateTimeOffset.UtcNow;
@@ -668,10 +841,26 @@ internal sealed class ParquetMaintenanceService : IDisposable
             if (actualRows <= 0 || actualRows != expectedRows)
             {
                 TryDeleteFile(tempPath);
+                if (actualRows != expectedRows)
+                {
+                    this.RecordFailure(
+                        report,
+                        "Compaction",
+                        "verification-failed",
+                        new InvalidDataException(
+                            $"Compacted row count {actualRows} did not match source row count {expectedRows} for partition '{partitionDirectory}'."));
+                }
+
                 return false;
             }
 
-            lock (this.fileGate)
+            if (!this.TryEnterFileGate(cancellationToken))
+            {
+                TryDeleteFile(tempPath);
+                return false;
+            }
+
+            try
             {
                 if (cancellationToken.IsCancellationRequested)
                 {
@@ -680,7 +869,11 @@ internal sealed class ParquetMaintenanceService : IDisposable
                 }
 
                 // Once retirement starts, finish publication so readers never lose the group.
-                return PublishCompactedFileLocked(group, finalPath, tempPath, trashRoot, groupTrashDirectory);
+                return this.PublishCompactedFileLocked(group, finalPath, tempPath, trashRoot, groupTrashDirectory, report);
+            }
+            finally
+            {
+                Monitor.Exit(this.fileGate);
             }
         }
         catch (OperationCanceledException)
@@ -692,7 +885,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DuckDBException or InvalidOperationException)
         {
-            this.lastError = ex;
+            this.RecordFailure(report, "Compaction", "group-failed", ex);
             TryDeleteFile(tempPath);
             return false;
         }
@@ -725,12 +918,13 @@ internal sealed class ParquetMaintenanceService : IDisposable
         return true;
     }
 
-    private static bool PublishCompactedFileLocked(
+    private bool PublishCompactedFileLocked(
         List<FileInfo> group,
         string finalPath,
         string tempPath,
         string trashRoot,
-        string groupTrashDirectory)
+        string groupTrashDirectory,
+        MaintenanceReport report)
     {
         Directory.CreateDirectory(groupTrashDirectory);
         var retired = new List<FileInfo>(group.Count);
@@ -743,16 +937,18 @@ internal sealed class ParquetMaintenanceService : IDisposable
                 retired.Add(file);
             }
         }
-        catch (IOException)
+        catch (IOException ex)
         {
-            RestoreRetired(retired, groupTrashDirectory);
+            this.RecordFailure(report, "Compaction", "retire-sources-failed", ex);
+            this.RestoreRetired(retired, groupTrashDirectory, report);
             TryDeleteEmptyDirectory(groupTrashDirectory);
             TryDeleteFile(tempPath);
             return false;
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException ex)
         {
-            RestoreRetired(retired, groupTrashDirectory);
+            this.RecordFailure(report, "Compaction", "retire-sources-failed", ex);
+            this.RestoreRetired(retired, groupTrashDirectory, report);
             TryDeleteEmptyDirectory(groupTrashDirectory);
             TryDeleteFile(tempPath);
             return false;
@@ -763,16 +959,18 @@ internal sealed class ParquetMaintenanceService : IDisposable
             // All sources are now outside the *.parquet glob; publishing is a single rename.
             File.Move(tempPath, finalPath);
         }
-        catch (IOException)
+        catch (IOException ex)
         {
-            RestoreRetired(group, groupTrashDirectory);
+            this.RecordFailure(report, "Compaction", "publish-failed", ex);
+            this.RestoreRetired(group, groupTrashDirectory, report);
             TryDeleteEmptyDirectory(groupTrashDirectory);
             TryDeleteFile(tempPath);
             return false;
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException ex)
         {
-            RestoreRetired(group, groupTrashDirectory);
+            this.RecordFailure(report, "Compaction", "publish-failed", ex);
+            this.RestoreRetired(group, groupTrashDirectory, report);
             TryDeleteEmptyDirectory(groupTrashDirectory);
             TryDeleteFile(tempPath);
             return false;
@@ -785,7 +983,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
         return true;
     }
 
-    private static void RestoreRetired(List<FileInfo> files, string groupTrashDirectory)
+    private void RestoreRetired(List<FileInfo> files, string groupTrashDirectory, MaintenanceReport report)
     {
         foreach (var file in files)
         {
@@ -797,16 +995,18 @@ internal sealed class ParquetMaintenanceService : IDisposable
                     File.Move(retiredPath, file.FullName);
                 }
             }
-            catch (IOException)
+            catch (IOException ex)
             {
+                this.RecordFailure(report, "Compaction", "restore-sources-failed", ex);
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException ex)
             {
+                this.RecordFailure(report, "Compaction", "restore-sources-failed", ex);
             }
         }
     }
 
-    private static IEnumerable<string> EnumerateParquetFiles(string root)
+    private IEnumerable<string> EnumerateParquetFiles(string root, MaintenanceReport report)
     {
         var pending = new Stack<string>();
         pending.Push(root);
@@ -820,12 +1020,14 @@ internal sealed class ParquetMaintenanceService : IDisposable
             {
                 files = Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly).ToArray();
             }
-            catch (IOException)
+            catch (IOException ex)
             {
+                this.RecordFailure(report, "Compaction", "enumerate-files-failed", ex);
                 continue;
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException ex)
             {
+                this.RecordFailure(report, "Compaction", "enumerate-files-failed", ex);
                 continue;
             }
 
@@ -843,12 +1045,14 @@ internal sealed class ParquetMaintenanceService : IDisposable
             {
                 subdirectories = Directory.EnumerateDirectories(directory, "*", SearchOption.TopDirectoryOnly).ToArray();
             }
-            catch (IOException)
+            catch (IOException ex)
             {
+                this.RecordFailure(report, "Compaction", "enumerate-directories-failed", ex);
                 continue;
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException ex)
             {
+                this.RecordFailure(report, "Compaction", "enumerate-directories-failed", ex);
                 continue;
             }
 

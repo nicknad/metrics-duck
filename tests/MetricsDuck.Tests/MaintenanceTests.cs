@@ -56,6 +56,7 @@ public sealed class MaintenanceTests
     public void ExporterStartup_EnforcesRetentionImmediately()
     {
         using var temp = new TempDirectory();
+        TestDb.WriteSchemaMarker(temp.Path);
         var today = DateOnly.FromDateTime(DateTime.UtcNow);
         var expiredPoints = CreatePartitionDir(temp.Path, TestDb.PointsDirectory, today.AddDays(-20));
         File.WriteAllText(Path.Combine(expiredPoints, "part-old.parquet"), "dummy");
@@ -80,6 +81,7 @@ public sealed class MaintenanceTests
     public void ExporterStartup_WithExemplarsDisabled_StillMaintainsExistingExemplarPartitions()
     {
         using var temp = new TempDirectory();
+        TestDb.WriteSchemaMarker(temp.Path);
         var today = DateOnly.FromDateTime(DateTime.UtcNow);
         var expiredExemplars = CreatePartitionDir(temp.Path, TestDb.ExemplarsDirectory, today.AddDays(-20));
         File.WriteAllText(Path.Combine(expiredExemplars, "part-old.parquet"), "dummy");

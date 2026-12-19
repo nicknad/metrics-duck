@@ -126,6 +126,61 @@ public sealed class PublicDiagnosticsTests
     }
 
     [Fact]
+    public void RunMaintenanceOnce_CompactionFailure_ReportsResultStatusLoggerAndEventSource()
+    {
+        using var temp = new TempDirectory();
+        var logFactory = new RecordingLoggerFactory();
+        var options = new DuckDbMetricExporterOptions
+        {
+            DataDirectory = temp.Path,
+            CompactionMinAge = TimeSpan.Zero,
+            CompactionTargetFileBytes = 1024 * 1024,
+            EnableBackgroundMaintenance = false,
+            LoggerFactory = logFactory,
+        };
+
+        using var exporter = new DuckDbMetricExporter(options);
+        var partition = Path.Combine(
+            temp.Path,
+            MetricsDuckSchema.Tables.MetricPoints,
+            $"date={DateOnly.FromDateTime(DateTime.UtcNow).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)}",
+            "hour=0");
+        Directory.CreateDirectory(partition);
+        var oldTimestamp = DateTime.UtcNow.AddMinutes(-30);
+        for (var i = 0; i < 2; i++)
+        {
+            var path = Path.Combine(partition, $"part-{i}.parquet");
+            File.WriteAllText(path, "not a parquet file");
+            File.SetLastWriteTimeUtc(path, oldTimestamp);
+        }
+
+        using var listener = new RecordingEventListener();
+        var result = exporter.RunMaintenanceOnce();
+
+        var error = Assert.IsType<DuckDbMetricFailure>(result.Error);
+        Assert.False(result.Canceled);
+        Assert.Equal("Compaction", error.Operation);
+        Assert.Equal("group-failed", error.Context);
+        Assert.False(string.IsNullOrWhiteSpace(error.ExceptionType));
+        Assert.False(string.IsNullOrWhiteSpace(error.ExceptionMessage));
+
+        var statusFailure = Assert.IsType<DuckDbMetricFailure>(exporter.GetStatus().LastFailure);
+        Assert.Equal(error.Operation, statusFailure.Operation);
+        Assert.Equal(error.Context, statusFailure.Context);
+
+        Assert.Contains(
+            logFactory.Entries,
+            entry => entry.Level == LogLevel.Error
+                && string.Equals(entry.Category, "MetricsDuck", StringComparison.Ordinal)
+                && entry.Message.Contains("maintenance failed", StringComparison.Ordinal));
+        Assert.Contains(
+            listener.Events,
+            e => string.Equals(e.Name, "MaintenanceFailed", StringComparison.Ordinal)
+                && string.Equals(e.Payload["operation"] as string, "Compaction", StringComparison.Ordinal)
+                && string.Equals(e.Payload["context"] as string, "group-failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Backpressure_UpdatesStatusAndWritesLoggerWarning()
     {
         using var temp = new TempDirectory();

@@ -40,6 +40,12 @@ internal static class DatasetSchema
             return;
         }
 
+        if (HasExistingData(dataDirectory))
+        {
+            throw new InvalidDataException(
+                $"DataDirectory '{dataDirectory}' contains existing table data but has no '{MetricsDuckSchema.SchemaFileName}' schema marker. Unmarked legacy datasets are not supported; migrate or remove the existing data, or create the marker with schema_version {MetricsDuckSchema.SchemaVersion} only if the data already conforms to the current schema.");
+        }
+
         var tempPath = Path.Combine(
             dataDirectory,
             string.Create(
@@ -70,6 +76,36 @@ internal static class DatasetSchema
             {
             }
         }
+    }
+
+    private static bool HasExistingData(string dataDirectory)
+    {
+        foreach (var table in MetricTableNames.All())
+        {
+            var tableDirectory = ParquetPaths.TableDirectory(dataDirectory, table);
+            if (!Directory.Exists(tableDirectory))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (Directory.EnumerateFiles(tableDirectory, "*", SearchOption.AllDirectories).Any())
+                {
+                    return true;
+                }
+            }
+            catch (IOException)
+            {
+                return true;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private sealed record Marker(int SchemaVersion);

@@ -81,6 +81,13 @@ internal static class TestDb
     public const string HistogramsDirectory = MetricsDuckSchema.Tables.Histograms;
     public const string ExemplarsDirectory = MetricsDuckSchema.Tables.Exemplars;
 
+    public static void WriteSchemaMarker(string dataDirectory)
+    {
+        File.WriteAllText(
+            Path.Combine(dataDirectory, MetricsDuckSchema.SchemaFileName),
+            """{"schema_version": 1}""");
+    }
+
     public static DuckDBConnection OpenInMemory()
     {
         var connection = new DuckDBConnection("Data Source=:memory:");
