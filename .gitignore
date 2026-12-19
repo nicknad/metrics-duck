@@ -5,3 +5,14 @@ TestResults/
 *.user
 *.suo
 App_Data/
+.opencode/
+
+# Generated validation run outputs (regenerate with the model/harness commands in validation/)
+validation/**/lib/*.dll
+validation/**/out-*/
+validation/**/statechart-*/
+validation/**/results/
+validation/**/probe-*/
+validation/**/rewritten/
+validation/**/charts/
+validation/**/logs/
