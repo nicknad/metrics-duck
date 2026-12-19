@@ -40,7 +40,7 @@ public sealed class FlushLifecycleTests
             "*.parquet",
             SearchOption.AllDirectories).Single();
         var relativePath = Path.GetRelativePath(Path.Combine(temp.Path, TestDb.PointsDirectory), file).Replace('\\', '/');
-        Assert.Matches(new Regex(@"^date=\d{4}-\d{2}-\d{2}/hour=\d{2}/part-.+\.parquet$", RegexOptions.NonBacktracking), relativePath);
+        Assert.Matches(new Regex(@"^date=\d{4}-\d{2}-\d{2}/hour=(?:[0-9]|1[0-9]|2[0-3])/part-.+\.parquet$", RegexOptions.NonBacktracking), relativePath);
 
         // A separate, file-backed connection reads the Parquet dataset while the exporter is still alive.
         var visualizerDb = Path.Combine(temp.Path, "visualizer.duckdb");
@@ -48,7 +48,7 @@ public sealed class FlushLifecycleTests
         var scan = TestDb.ParquetScan(temp.Path, TestDb.PointsDirectory);
         var columns = TestDb.Describe(visualizer, $"SELECT * FROM {scan}");
         Assert.Contains(("date", "DATE"), columns);
-        Assert.Contains(columns, column => string.Equals(column.Name, "hour", StringComparison.Ordinal));
+        Assert.Contains(("hour", "BIGINT"), columns);
 
         var row = TestDb.Query(
             visualizer,

@@ -9,9 +9,9 @@ internal enum MetricTable
 
 internal static class MetricTableNames
 {
-    public const string MetricPoints = "otel_metric_points";
-    public const string Histograms = "otel_histograms";
-    public const string Exemplars = "otel_exemplars";
+    public const string MetricPoints = MetricsDuckSchema.Tables.MetricPoints;
+    public const string Histograms = MetricsDuckSchema.Tables.Histograms;
+    public const string Exemplars = MetricsDuckSchema.Tables.Exemplars;
 
     public static string ToDirectoryName(this MetricTable table) => table switch
     {
@@ -21,9 +21,10 @@ internal static class MetricTableNames
         _ => throw new ArgumentOutOfRangeException(nameof(table), table, "Unknown metric table."),
     };
 
-    public static IReadOnlyList<MetricTable> All(bool includeExemplars) => includeExemplars
-        ? [MetricTable.MetricPoints, MetricTable.Histograms, MetricTable.Exemplars]
-        : [MetricTable.MetricPoints, MetricTable.Histograms];
+    // Maintenance always covers all three tables, even when IncludeExemplars is currently false,
+    // so previously written exemplar partitions are still recovered, compacted, and expired.
+    public static IReadOnlyList<MetricTable> All() =>
+        [MetricTable.MetricPoints, MetricTable.Histograms, MetricTable.Exemplars];
 }
 
 internal readonly record struct PartitionKey(MetricTable Table, DateOnly Date, int? Hour)
@@ -71,7 +72,8 @@ internal sealed record HistogramRecord(
     string[] AttributeKeys,
     string[] AttributeValues,
     string[] ResourceKeys,
-    string[] ResourceValues);
+    string[] ResourceValues,
+    bool IsOverflow);
 
 internal sealed record ExemplarRecord(
     DateTimeOffset Timestamp,

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using OpenTelemetry.Metrics;
 
 namespace MetricsDuck;
@@ -73,7 +74,7 @@ public sealed class DuckDbMetricExporterOptions
     public long MaxStagedBytes { get; set; } = 256L * 1024 * 1024;
 
     /// <summary>
-    /// Gets or sets a value indicating whether partitions include an <c>hour=HH</c> level below
+    /// Gets or sets a value indicating whether partitions include an <c>hour=H</c> level (0–23) below
     /// <c>date=YYYY-MM-DD</c>. Defaults to <see langword="false"/> (daily partitions).
     /// </summary>
     public bool PartitionByHour { get; set; }
@@ -112,9 +113,17 @@ public sealed class DuckDbMetricExporterOptions
     /// <summary>
     /// Gets or sets a value indicating whether the background compaction and retention timer runs.
     /// Even when disabled, retention and orphan recovery run when the exporter starts, and maintenance can
-    /// still be triggered through the internal maintenance service. Defaults to <see langword="true"/>.
+    /// still be triggered with <see cref="DuckDbMetricExporter.RunMaintenanceOnce(CancellationToken)"/>.
+    /// Defaults to <see langword="true"/>.
     /// </summary>
     public bool EnableBackgroundMaintenance { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets an optional logger factory used for diagnostics under the <c>MetricsDuck</c> logger
+    /// category. When <see langword="null"/>, failure diagnostics are only written to the
+    /// <c>MetricsDuck</c> <see cref="System.Diagnostics.Tracing.EventSource"/>.
+    /// </summary>
+    public ILoggerFactory? LoggerFactory { get; set; }
 
     internal DuckDbMetricExporterOptions Snapshot() => new()
     {
@@ -135,6 +144,7 @@ public sealed class DuckDbMetricExporterOptions
         CompactionTargetFileBytes = this.CompactionTargetFileBytes,
         RetentionPeriod = this.RetentionPeriod,
         EnableBackgroundMaintenance = this.EnableBackgroundMaintenance,
+        LoggerFactory = this.LoggerFactory,
     };
 
 #pragma warning disable MA0015 // Validate has no parameters; property names are reported as paramName so option errors identify the failing option.

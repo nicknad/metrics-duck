@@ -199,6 +199,7 @@ public sealed class ScalarExportTests
                 ("neg_counts", "UBIGINT[]"),
                 ("attributes", "MAP(VARCHAR, VARCHAR)"),
                 ("resource_attrs", "MAP(VARCHAR, VARCHAR)"),
+                ("is_overflow", "BOOLEAN"),
                 ("date", "DATE"),
             ],
             columns);

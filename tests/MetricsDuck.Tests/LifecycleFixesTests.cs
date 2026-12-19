@@ -1688,7 +1688,8 @@ public sealed class LifecycleFixesTests
             AttributeKeys: Array.Empty<string>(),
             AttributeValues: Array.Empty<string>(),
             ResourceKeys: Array.Empty<string>(),
-            ResourceValues: Array.Empty<string>());
+            ResourceValues: Array.Empty<string>(),
+            IsOverflow: false);
     }
 
     private static ExemplarRecord CreateExemplar(DateTimeOffset timestamp, string metricName, double value)

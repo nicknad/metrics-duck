@@ -53,11 +53,11 @@ internal static class MetricBatchMaterializer
                         break;
 
                     case MetricType.Histogram:
-                        collectExemplars = AppendExplicitHistogram(target, metric, timestamp, temporality, in point, tags, resourceTags);
+                        collectExemplars = AppendExplicitHistogram(target, metric, timestamp, temporality, in point, tags, resourceTags, isOverflow);
                         break;
 
                     case MetricType.ExponentialHistogram:
-                        collectExemplars = AppendExponentialHistogram(target, metric, timestamp, temporality, in point, tags, resourceTags);
+                        collectExemplars = AppendExponentialHistogram(target, metric, timestamp, temporality, in point, tags, resourceTags, isOverflow);
                         break;
                 }
 
@@ -119,7 +119,8 @@ internal static class MetricBatchMaterializer
         string? temporality,
         in MetricPoint point,
         (string[] Keys, string[] Values) tags,
-        (string[] Keys, string[] Values) resourceTags)
+        (string[] Keys, string[] Values) resourceTags,
+        bool isOverflow)
     {
         var count = point.GetHistogramCount();
         if (count == 0)
@@ -171,7 +172,8 @@ internal static class MetricBatchMaterializer
             tags.Keys,
             tags.Values,
             resourceTags.Keys,
-            resourceTags.Values));
+            resourceTags.Values,
+            isOverflow));
 
         return true;
     }
@@ -183,7 +185,8 @@ internal static class MetricBatchMaterializer
         string? temporality,
         in MetricPoint point,
         (string[] Keys, string[] Values) tags,
-        (string[] Keys, string[] Values) resourceTags)
+        (string[] Keys, string[] Values) resourceTags,
+        bool isOverflow)
     {
         var count = point.GetHistogramCount();
         if (count == 0)
@@ -229,7 +232,8 @@ internal static class MetricBatchMaterializer
             tags.Keys,
             tags.Values,
             resourceTags.Keys,
-            resourceTags.Values));
+            resourceTags.Values,
+            isOverflow));
 
         return true;
     }

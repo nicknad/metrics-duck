@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using OpenTelemetry.Metrics;
 
 namespace MetricsDuck;
@@ -39,19 +40,31 @@ public static class DuckDbMetricExporterExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(options);
-        options.Validate();
+        var snapshot = options.Snapshot();
+        snapshot.Validate();
 
-#pragma warning disable IDISP001 // Ownership of the exporter and reader transfers to the meter provider via AddReader; the catch disposes both on failure.
-        var exporter = new DuckDbMetricExporter(options);
+#pragma warning disable IDISP001 // Ownership of the exporter and reader transfers to the meter provider via AddReader; DI also disposes its singleton instance and the catch disposes both on failure.
+        var exporter = new DuckDbMetricExporter(snapshot);
         PeriodicExportingMetricReader? reader = null;
         try
         {
             reader = new PeriodicExportingMetricReader(
                 exporter,
-                options.ExportIntervalMilliseconds,
-                options.ExportTimeoutMilliseconds,
-                options.MaxExportBatchSize);
-            reader.TemporalityPreference = options.TemporalityPreference;
+                snapshot.ExportIntervalMilliseconds,
+                snapshot.ExportTimeoutMilliseconds,
+                snapshot.MaxExportBatchSize);
+            reader.TemporalityPreference = snapshot.TemporalityPreference;
+
+            try
+            {
+                builder.ConfigureServices(services => services.AddSingleton(exporter));
+            }
+            catch (NotSupportedException)
+            {
+                // MeterProviderBuilder instances created without DI (for example Sdk.CreateMeterProviderBuilder)
+                // cannot register services; the exporter remains owned by the reader in that case.
+            }
+
             return builder.AddReader(reader);
         }
         catch
@@ -61,5 +74,45 @@ public static class DuckDbMetricExporterExtensions
             throw;
         }
 #pragma warning restore IDISP001
+    }
+
+    /// <summary>
+    /// Registers <see cref="DuckDbMetricExporter"/> and its <see cref="PeriodicExportingMetricReader"/>
+    /// with an <see cref="IServiceCollection"/> so the exporter can also be resolved directly for status,
+    /// manual maintenance, or flush control.
+    /// </summary>
+    /// <param name="services">Application service collection.</param>
+    /// <param name="configure">Callback that configures the exporter and reader options.</param>
+    /// <returns>The supplied <paramref name="services"/> for chaining.</returns>
+    public static IServiceCollection AddDuckDbExporter(
+        this IServiceCollection services,
+        Action<DuckDbMetricExporterOptions> configure)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configure);
+
+        var options = new DuckDbMetricExporterOptions();
+        configure(options);
+        return AddDuckDbExporter(services, options);
+    }
+
+    /// <summary>
+    /// Registers <see cref="DuckDbMetricExporter"/> and its <see cref="PeriodicExportingMetricReader"/>
+    /// with an <see cref="IServiceCollection"/> so the exporter can also be resolved directly for status,
+    /// manual maintenance, or flush control.
+    /// </summary>
+    /// <param name="services">Application service collection.</param>
+    /// <param name="options">Exporter and reader options.</param>
+    /// <returns>The supplied <paramref name="services"/> for chaining.</returns>
+    public static IServiceCollection AddDuckDbExporter(
+        this IServiceCollection services,
+        DuckDbMetricExporterOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(options);
+
+        var snapshot = options.Snapshot();
+        snapshot.Validate();
+        return services.ConfigureOpenTelemetryMeterProvider(builder => builder.AddDuckDbExporter(snapshot));
     }
 }

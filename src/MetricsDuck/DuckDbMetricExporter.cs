@@ -1,5 +1,7 @@
 using System.Globalization;
 using MetricsDuck.Internal;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using OpenTelemetry;
 using OpenTelemetry.Metrics;
 
@@ -51,6 +53,7 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
     private readonly DuckDbMetricExporterOptions options;
     private readonly DuckDbMetricStore store;
     private readonly ParquetMaintenanceService maintenance;
+    private readonly ILogger logger;
     private FailureInfo? lastFailure;
     private FailureInfo? lastSecondaryFailure;
     private bool disposed;
@@ -71,10 +74,11 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
         snapshot.Validate();
 
         this.options = snapshot;
-        this.store = new DuckDbMetricStore(snapshot);
+        this.logger = snapshot.LoggerFactory?.CreateLogger("MetricsDuck") ?? NullLogger.Instance;
+        this.store = new DuckDbMetricStore(snapshot, this.logger);
         try
         {
-            this.maintenance = new ParquetMaintenanceService(snapshot, this.store.FileGate);
+            this.maintenance = new ParquetMaintenanceService(snapshot, this.store.FileGate, this.logger);
             this.maintenance.Start();
         }
         catch
@@ -110,6 +114,61 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
     internal int StagedRowCount => this.store.StagedRowCount;
 
     internal long StagedBytes => this.store.StagedBytes;
+
+    /// <summary>
+    /// Returns a non-blocking snapshot of staged rows, bytes, lifecycle state, and the most recent
+    /// recorded failure.
+    /// </summary>
+    /// <returns>The current exporter status.</returns>
+    public DuckDbMetricExporterStatus GetStatus()
+    {
+        var failure = this.LastFailure ?? this.store.LastFailure;
+        return new DuckDbMetricExporterStatus(
+            this.store.StagedRowCountSnapshot,
+            this.store.StagedBytesSnapshot,
+            this.store.IsFaulted,
+            Volatile.Read(ref this.storeFinalized),
+            Volatile.Read(ref this.finalFlushSucceeded),
+            failure?.ToPublic());
+    }
+
+    /// <summary>
+    /// Runs one compaction, retention, and orphan-recovery maintenance pass immediately. The pass is
+    /// serialized with the background maintenance timer and works when
+    /// <see cref="DuckDbMetricExporterOptions.EnableBackgroundMaintenance"/> is disabled.
+    /// </summary>
+    /// <param name="cancellationToken">Optional cancellation token for the maintenance pass.</param>
+    /// <returns>Counts for work completed during the pass and any unexpected failure.</returns>
+    /// <exception cref="ObjectDisposedException">The exporter has been shut down or disposed.</exception>
+    public DuckDbMetricMaintenanceResult RunMaintenanceOnce(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref this.disposed), this);
+
+        try
+        {
+            var report = this.maintenance.RunOnce(DateTimeOffset.UtcNow, cancellationToken);
+            return new DuckDbMetricMaintenanceResult(
+                report.CompactedGroups,
+                report.RemovedPartitions,
+                report.RestoredFragments,
+                cancellationToken.IsCancellationRequested,
+                Error: null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new DuckDbMetricMaintenanceResult(0, 0, 0, Canceled: true, Error: null);
+        }
+        catch (Exception ex)
+        {
+            this.RecordFailure("RunMaintenanceOnce", "maintenance-failed", ex, emitEvent: true);
+            return new DuckDbMetricMaintenanceResult(
+                0,
+                0,
+                0,
+                cancellationToken.IsCancellationRequested,
+                this.LastFailure?.ToPublic());
+        }
+    }
 
     /// <inheritdoc/>
     public override ExportResult Export(in Batch<Metric> batch)
@@ -348,7 +407,7 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
             catch (Exception ex)
             {
                 releaseError = ex;
-                Volatile.Write(ref this.lastSecondaryFailure, new FailureInfo("Dispose", "maintenance-stop-failed", ex));
+                Volatile.Write(ref this.lastSecondaryFailure, FailureInfo.Create("Dispose", "maintenance-stop-failed", ex));
             }
 
             try
@@ -358,13 +417,24 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
             catch (Exception ex)
             {
                 releaseError ??= ex;
-                Volatile.Write(ref this.lastSecondaryFailure, new FailureInfo("Dispose", "store-release-failed", ex));
+                Volatile.Write(ref this.lastSecondaryFailure, FailureInfo.Create("Dispose", "store-release-failed", ex));
             }
 
             if (!recoveredByConcurrentFlush || releaseError is not null)
             {
                 var storeReleased = this.store.IsDisposed;
                 MetricsDuckEventSource.Log.DisposeFailed(
+                    FailureInfo.TypeName(exception),
+                    exception.Message,
+                    stagedRows,
+                    stagedBytes,
+                    storeFaulted,
+                    storeReleased,
+                    releaseError is null ? string.Empty : FailureInfo.TypeName(releaseError),
+                    releaseError?.Message ?? string.Empty);
+                this.logger.LogError(
+                    exception,
+                    "MetricsDuck Dispose failed to finalize and abandoned staged rows: exceptionType={ExceptionType} message={ExceptionMessage} stagedRows={StagedRows} stagedBytes={StagedBytes} storeFaulted={StoreFaulted} storeReleased={StoreReleased} releaseExceptionType={ReleaseExceptionType} releaseMessage={ReleaseMessage}",
                     FailureInfo.TypeName(exception),
                     exception.Message,
                     stagedRows,
@@ -384,6 +454,15 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
         var reason = this.BuildBackpressureReason(batch, stagedRows, stagedBytes);
         this.RecordFailure("Export", "backpressure", new InvalidOperationException(reason), emitEvent: false);
         MetricsDuckEventSource.Log.ExportBackpressure(
+            "Export",
+            "backpressure",
+            reason,
+            batch.TotalRows,
+            batch.EstimatedBytes,
+            stagedRows,
+            stagedBytes);
+        this.logger.LogWarning(
+            "MetricsDuck export rejected batch due to staging backpressure: operation={Operation} context={Context} reason={Reason} batchRows={BatchRows} batchBytes={BatchBytes} stagedRows={StagedRows} stagedBytes={StagedBytes}",
             "Export",
             "backpressure",
             reason,
@@ -423,20 +502,33 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
 
     private void RecordFailure(string operation, string context, Exception exception, bool emitEvent)
     {
-        Volatile.Write(ref this.lastFailure, new FailureInfo(operation, context, exception));
+        Volatile.Write(ref this.lastFailure, FailureInfo.Create(operation, context, exception));
         if (emitEvent)
         {
             // Reads must not take store.gate: lifecycle-lock timeouts reach here while another thread
             // may be holding the store gate in a long-running COPY. The staged counters are written
             // independently for diagnostics only.
+            var stagedRows = this.store.StagedRowCountSnapshot;
+            var stagedBytes = this.store.StagedBytesSnapshot;
+            var finalized = Volatile.Read(ref this.storeFinalized);
             MetricsDuckEventSource.Log.OperationFailed(
                 operation,
                 context,
                 FailureInfo.TypeName(exception),
                 exception.Message,
-                this.store.StagedRowCountSnapshot,
-                this.store.StagedBytesSnapshot,
-                Volatile.Read(ref this.storeFinalized));
+                stagedRows,
+                stagedBytes,
+                finalized);
+            this.logger.LogError(
+                exception,
+                "MetricsDuck exporter operation failed: operation={Operation} context={Context} exceptionType={ExceptionType} message={ExceptionMessage} stagedRows={StagedRows} stagedBytes={StagedBytes} storeFinalized={StoreFinalized}",
+                operation,
+                context,
+                FailureInfo.TypeName(exception),
+                exception.Message,
+                stagedRows,
+                stagedBytes,
+                finalized);
         }
     }
 }

@@ -1,5 +1,7 @@
 using System.Globalization;
 using DuckDB.NET.Data;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MetricsDuck.Internal;
 
@@ -19,6 +21,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
     private readonly DuckDbMetricExporterOptions options;
     private readonly string dataDirectory;
     private readonly object fileGate;
+    private readonly ILogger logger;
 #pragma warning disable MA0158 // Monitor object locks are used so Coyote can rewrite maintenance lifecycle locks cooperatively during validation.
     private readonly object lifecycleGate = new();
     private readonly object passGate = new();
@@ -29,7 +32,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
     private bool stopRequested;
     private Exception? lastError;
 
-    public ParquetMaintenanceService(DuckDbMetricExporterOptions options, object fileGate)
+    public ParquetMaintenanceService(DuckDbMetricExporterOptions options, object fileGate, ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(fileGate);
@@ -38,6 +41,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
         this.options = options;
         this.dataDirectory = Path.GetFullPath(options.DataDirectory);
         this.fileGate = fileGate;
+        this.logger = logger ?? NullLogger.Instance;
     }
 
     internal Exception? LastError => Volatile.Read(ref this.lastError);
@@ -239,6 +243,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
         {
             // Maintenance is best-effort and must never take down the host loop.
             this.lastError = ex;
+            this.logger.LogError(ex, "MetricsDuck background maintenance failed.");
         }
     }
 
@@ -246,7 +251,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
     {
         var cutoffDate = DateOnly.FromDateTime(now.UtcDateTime.Subtract(this.options.RetentionPeriod));
 
-        foreach (var table in MetricTableNames.All(this.options.IncludeExemplars))
+        foreach (var table in MetricTableNames.All())
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -314,7 +319,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
     private void RecoverOrphansLocked(MaintenanceReport report)
     {
-        foreach (var table in MetricTableNames.All(this.options.IncludeExemplars))
+        foreach (var table in MetricTableNames.All())
         {
             var tableDirectory = ParquetPaths.TableDirectory(this.dataDirectory, table);
             if (!Directory.Exists(tableDirectory))
@@ -438,7 +443,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
     private void CompactAll(DateTimeOffset now, MaintenanceReport report, CancellationToken cancellationToken)
     {
-        foreach (var table in MetricTableNames.All(this.options.IncludeExemplars))
+        foreach (var table in MetricTableNames.All())
         {
             if (cancellationToken.IsCancellationRequested)
             {

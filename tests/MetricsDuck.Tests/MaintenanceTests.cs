@@ -24,7 +24,7 @@ public sealed class MaintenanceTests
         var boundaryDate = new DateOnly(2026, 12, 3); // exactly at the cutoff date: kept for the whole day
         var recentDate = new DateOnly(2026, 12, 12);
 
-        var expiredPoints = CreatePartitionDir(temp.Path, TestDb.PointsDirectory, expiredDate, "hour=00");
+        var expiredPoints = CreatePartitionDir(temp.Path, TestDb.PointsDirectory, expiredDate, "hour=0");
         File.WriteAllText(Path.Combine(expiredPoints, "part-a.parquet"), "dummy");
         var boundaryPoints = CreatePartitionDir(temp.Path, TestDb.PointsDirectory, boundaryDate);
         File.WriteAllText(Path.Combine(boundaryPoints, "part-a.parquet"), "dummy");
@@ -73,6 +73,36 @@ public sealed class MaintenanceTests
         {
             Assert.False(Directory.Exists(expiredPoints));
             Assert.True(Directory.Exists(recentPoints));
+        }
+    }
+
+    [Fact]
+    public void ExporterStartup_WithExemplarsDisabled_StillMaintainsExistingExemplarPartitions()
+    {
+        using var temp = new TempDirectory();
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var expiredExemplars = CreatePartitionDir(temp.Path, TestDb.ExemplarsDirectory, today.AddDays(-20));
+        File.WriteAllText(Path.Combine(expiredExemplars, "part-old.parquet"), "dummy");
+        var recentExemplars = CreatePartitionDir(temp.Path, TestDb.ExemplarsDirectory, today.AddDays(-1));
+        var orphanTemp = Path.Combine(recentExemplars, ".part-orphan.parquet.tmp");
+        File.WriteAllText(orphanTemp, "dummy");
+        var recentExemplarFile = Path.Combine(recentExemplars, "part-keep.parquet");
+        File.WriteAllText(recentExemplarFile, "dummy");
+
+        var options = new DuckDbMetricExporterOptions
+        {
+            DataDirectory = temp.Path,
+            RetentionPeriod = TimeSpan.FromDays(14),
+            IncludeExemplars = false,
+            EnableBackgroundMaintenance = false,
+        };
+
+        using (new DuckDbMetricExporter(options))
+        {
+            Assert.False(Directory.Exists(expiredExemplars));
+            Assert.True(Directory.Exists(recentExemplars));
+            Assert.False(File.Exists(orphanTemp));
+            Assert.True(File.Exists(recentExemplarFile));
         }
     }
 

@@ -1,5 +1,7 @@
 using System.Runtime.ExceptionServices;
 using DuckDB.NET.Data;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MetricsDuck.Internal;
 
@@ -25,6 +27,7 @@ internal sealed class DuckDbMetricStore : IDisposable
     private readonly DuckDbMetricExporterOptions options;
     private readonly string dataDirectory;
     private readonly DuckDBConnection connection;
+    private readonly ILogger logger;
     private readonly Dictionary<PartitionKey, StagedPartitionTally> stagedPartitions = [];
     private Appenders? appenders;
     private bool disposed;
@@ -37,14 +40,16 @@ internal sealed class DuckDbMetricStore : IDisposable
     private long stagedBytes;
     private DateTimeOffset? firstStagedAt;
 
-    public DuckDbMetricStore(DuckDbMetricExporterOptions options)
+    public DuckDbMetricStore(DuckDbMetricExporterOptions options, ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
 
         this.options = options;
+        this.logger = logger ?? NullLogger.Instance;
         this.dataDirectory = Path.GetFullPath(options.DataDirectory);
         Directory.CreateDirectory(this.dataDirectory);
+        DatasetSchema.EnsureVersion(this.dataDirectory);
 
         this.connection = new DuckDBConnection("Data Source=:memory:");
         try
@@ -391,7 +396,8 @@ internal sealed class DuckDbMetricStore : IDisposable
                 attribute_keys VARCHAR[] NOT NULL,
                 attribute_values VARCHAR[] NOT NULL,
                 resource_keys VARCHAR[] NOT NULL,
-                resource_values VARCHAR[] NOT NULL
+                resource_values VARCHAR[] NOT NULL,
+                is_overflow BOOLEAN NOT NULL
             );
             """;
 
@@ -578,6 +584,7 @@ internal sealed class DuckDbMetricStore : IDisposable
                     row.AppendValue(r.AttributeValues);
                     row.AppendValue(r.ResourceKeys);
                     row.AppendValue(r.ResourceValues);
+                    row.AppendValue(r.IsOverflow);
                 });
 
                 this.AccumulateStagedDelta(deltas, MetricTable.Histograms, record.Timestamp, ByteEstimate.For(record));
@@ -931,14 +938,14 @@ internal sealed class DuckDbMetricStore : IDisposable
 
     private void RecordFailureLocked(string operation, string context, Exception exception, bool isTimeout)
     {
-        Volatile.Write(ref this.lastFailure, new FailureInfo(operation, context, exception));
-        WriteFailureEvent(operation, context, exception, isTimeout, this.stagedRows, this.stagedBytes, this.IsFaulted);
+        Volatile.Write(ref this.lastFailure, FailureInfo.Create(operation, context, exception));
+        this.WriteFailureEvent(operation, context, exception, isTimeout, this.stagedRows, this.stagedBytes, this.IsFaulted);
     }
 
     private void RecordFailureOutsideLock(string operation, string context, Exception exception, bool isTimeout)
     {
-        Volatile.Write(ref this.lastFailure, new FailureInfo(operation, context, exception));
-        WriteFailureEvent(
+        Volatile.Write(ref this.lastFailure, FailureInfo.Create(operation, context, exception));
+        this.WriteFailureEvent(
             operation,
             context,
             exception,
@@ -948,7 +955,7 @@ internal sealed class DuckDbMetricStore : IDisposable
             this.IsFaulted);
     }
 
-    private static void WriteFailureEvent(
+    private void WriteFailureEvent(
         string operation,
         string context,
         Exception exception,
@@ -967,10 +974,29 @@ internal sealed class DuckDbMetricStore : IDisposable
                 exception.Message,
                 stagedRows,
                 stagedBytes);
+            this.logger.LogWarning(
+                exception,
+                "MetricsDuck flush timed out or was canceled: operation={Operation} context={Context} exceptionType={ExceptionType} message={ExceptionMessage} stagedRows={StagedRows} stagedBytes={StagedBytes}",
+                operation,
+                context,
+                exceptionType,
+                exception.Message,
+                stagedRows,
+                stagedBytes);
         }
         else
         {
             MetricsDuckEventSource.Log.FlushFailed(
+                operation,
+                context,
+                exceptionType,
+                exception.Message,
+                stagedRows,
+                stagedBytes,
+                faulted);
+            this.logger.LogError(
+                exception,
+                "MetricsDuck flush failed: operation={Operation} context={Context} exceptionType={ExceptionType} message={ExceptionMessage} stagedRows={StagedRows} stagedBytes={StagedBytes} storeFaulted={StoreFaulted}",
                 operation,
                 context,
                 exceptionType,
@@ -995,7 +1021,7 @@ internal sealed class DuckDbMetricStore : IDisposable
             Volatile.Write(ref this.cleanupError, cleanup);
         }
 
-        Volatile.Write(ref this.lastFailure, new FailureInfo(operation, context, primary));
+        Volatile.Write(ref this.lastFailure, FailureInfo.Create(operation, context, primary));
         if (cleanup is not null)
         {
             MetricsDuckEventSource.Log.CleanupFailed(
@@ -1007,10 +1033,21 @@ internal sealed class DuckDbMetricStore : IDisposable
                 retainedPartitions,
                 this.stagedRows,
                 this.stagedBytes);
+            this.logger.LogError(
+                primary,
+                "MetricsDuck cleanup failed while handling a flush failure: operation={Operation} primaryExceptionType={PrimaryExceptionType} primaryMessage={PrimaryMessage} cleanupExceptionType={CleanupExceptionType} cleanupMessage={CleanupMessage} retainedPartitions={RetainedPartitions} stagedRows={StagedRows} stagedBytes={StagedBytes}; store is faulted",
+                operation,
+                FailureInfo.TypeName(primary),
+                primary.Message,
+                FailureInfo.TypeName(cleanup),
+                cleanup.Message,
+                retainedPartitions,
+                this.stagedRows,
+                this.stagedBytes);
         }
         else
         {
-            WriteFailureEvent(operation, context, primary, isTimeout: false, this.stagedRows, this.stagedBytes, faulted: true);
+            this.WriteFailureEvent(operation, context, primary, isTimeout: false, this.stagedRows, this.stagedBytes, faulted: true);
         }
     }
 
@@ -1062,7 +1099,8 @@ internal sealed class DuckDbMetricStore : IDisposable
                        neg_offset,
                        neg_counts,
                        map(attribute_keys, attribute_values) AS attributes,
-                       map(resource_keys, resource_values) AS resource_attrs
+                       map(resource_keys, resource_values) AS resource_attrs,
+                       is_overflow
                 FROM {HistogramsTable}
                 {where}
                 """,

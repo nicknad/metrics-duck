@@ -6,8 +6,23 @@ namespace MetricsDuck.Internal;
 /// Recorded failure information kept for diagnostics and tests. The original exception is preserved
 /// together with the operation and short context that produced it.
 /// </summary>
-internal sealed record FailureInfo(string Operation, string Context, Exception Exception)
+internal sealed record FailureInfo(string Operation, string Context, Exception Exception, DateTimeOffset OccurredAtUtc)
 {
+    public static FailureInfo Create(string operation, string context, Exception exception)
+    {
+        return new FailureInfo(operation, context, exception, DateTimeOffset.UtcNow);
+    }
+
+    public DuckDbMetricFailure ToPublic()
+    {
+        return new DuckDbMetricFailure(
+            this.Operation,
+            this.Context,
+            TypeName(this.Exception),
+            this.Exception.Message,
+            this.OccurredAtUtc);
+    }
+
     public static string TypeName(Exception exception)
     {
         return exception.GetType().FullName ?? exception.GetType().Name;

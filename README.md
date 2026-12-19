@@ -1,6 +1,6 @@
 # MetricsDuck
 
-A lightweight OpenTelemetry metric exporter for .NET that stages metrics in an embedded, **private in-memory DuckDB** database and flushes immutable, **ZSTD-compressed Parquet** files partitioned by `date=YYYY-MM-DD` (optionally `hour=HH`).
+A lightweight OpenTelemetry metric exporter for .NET that stages metrics in an embedded, **private in-memory DuckDB** database and flushes immutable, **ZSTD-compressed Parquet** files partitioned by `date=YYYY-MM-DD` (optionally `hour=H`, 0–23).
 
 Because the exporter never opens a shared `.duckdb` file, a separate visualization process can query the Parquet dataset while the web app keeps writing without DuckDB file-lock contention.
 
@@ -25,9 +25,9 @@ DuckDbMetricExporter ──▶ private in-memory DuckDB staging tables (DuckDBAp
         ├─ ForceFlush / Dispose / shutdown also flush pending rows
         ▼
 data/
-  otel_metric_points/date=YYYY-MM-DD/[hour=HH/]part-*.parquet
-  otel_histograms/date=YYYY-MM-DD/[hour=HH/]part-*.parquet
-  otel_exemplars/date=YYYY-MM-DD/[hour=HH/]part-*.parquet
+  otel_metric_points/date=YYYY-MM-DD/[hour=H/]part-*.parquet
+  otel_histograms/date=YYYY-MM-DD/[hour=H/]part-*.parquet
+  otel_exemplars/date=YYYY-MM-DD/[hour=H/]part-*.parquet
         │
         ▼
 ParquetMaintenanceService (out of band)
@@ -66,6 +66,38 @@ builder.Services.AddOpenTelemetry()
 
 `AddOpenTelemetry()` comes from the `OpenTelemetry.Extensions.Hosting` package. The sample sets **Delta** temporality because the dashboard SQL below is written for delta rates and distributions; the options default is OpenTelemetry's standard **Cumulative** temporality.
 
+### ASP.NET Core and HttpClient metrics
+
+`MetricsDuck` subscribes to no meters itself. It exports the metrics that the OpenTelemetry `MeterProvider` already collects. To collect ASP.NET Core and `HttpClient` metrics, add their instrumentation inside `.WithMetrics(...)`:
+
+```csharp
+using MetricsDuck;
+using OpenTelemetry;
+using OpenTelemetry.Metrics;
+
+builder.Services.AddOpenTelemetry()
+    .WithMetrics(metrics => metrics
+        .AddMeter("MyApp")
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddDuckDbExporter(options =>
+        {
+            options.DataDirectory = Path.Combine(builder.Environment.ContentRootPath, "App_Data", "metrics");
+        }));
+```
+
+`AddAspNetCoreInstrumentation()` comes from `OpenTelemetry.Instrumentation.AspNetCore`. `AddHttpClientInstrumentation()` comes from `OpenTelemetry.Instrumentation.Http`. Use package versions that match the `OpenTelemetry` package.
+
+Registration on `.WithTracing(...)` does not collect metrics. The `MeterProvider` receives instruments only from registrations on `.WithMetrics(...)` and its views.
+
+On .NET 10 and later, the runtime emits built-in `HttpClient` metrics through the `System.Net.Http` meter. `AddHttpClientInstrumentation()` enables all built-in `HttpClient` metrics by default. To enable them without the instrumentation package, call `.AddMeter("System.Net.Http")` on the metrics builder instead. The emitted metrics are the same.
+
+`builder.Services.AddHttpClient()` registers `IHttpClientFactory` only. It does not connect `HttpClient` to OpenTelemetry.
+
+`MetricsDuck` exports every metric that the `MeterProvider` collects. It has no meter filter of its own.
+
+The OpenTelemetry SDK applies the recommended histogram buckets to `http.client.request.duration` by default since version 1.6.0. Add a view only to change the boundaries, filter tags, or drop the instrument.
+
 ### Explicit `PeriodicExportingMetricReader`
 
 If you want to own the reader, construct it yourself. This is equivalent to what `AddDuckDbExporter` does:
@@ -96,6 +128,51 @@ builder.Services.AddOpenTelemetry()
 
 The meter provider owns and disposes the reader and exporter. Dispose / shutdown triggers a final collection and flushes pending staged rows to Parquet.
 
+### Resolving the exporter, status, and manual maintenance
+
+When the `MeterProviderBuilder` is backed by an `IServiceCollection` (as with `builder.Services.AddOpenTelemetry()`), `AddDuckDbExporter` also registers the same `DuckDbMetricExporter` instance as a singleton so host code can inject it:
+
+```csharp
+using MetricsDuck;
+using Microsoft.Extensions.Logging;
+
+public sealed class MetricsMaintenanceService(DuckDbMetricExporter exporter)
+{
+    public DuckDbMetricExporterStatus GetStatus() => exporter.GetStatus();
+
+    public DuckDbMetricMaintenanceResult RunMaintenance() => exporter.RunMaintenanceOnce();
+
+    public void ReportLastFailure(ILogger logger)
+    {
+        var status = exporter.GetStatus();
+        if (status.LastFailure is { } failure)
+        {
+            logger.LogWarning(
+                "{Operation}/{Context} failed at {OccurredAtUtc}: {ExceptionType}: {ExceptionMessage}",
+                failure.Operation,
+                failure.Context,
+                failure.OccurredAtUtc,
+                failure.ExceptionType,
+                failure.ExceptionMessage);
+        }
+    }
+}
+```
+
+If you configure services directly, the equivalent overload is:
+
+```csharp
+builder.Services.AddOpenTelemetry()
+    .WithMetrics(metrics => metrics.AddMeter("MyApp"));
+
+builder.Services.AddDuckDbExporter(options =>
+{
+    options.DataDirectory = Path.Combine(builder.Environment.ContentRootPath, "App_Data", "metrics");
+});
+```
+
+`AddDuckDbExporter` on `MeterProviderBuilder` instances created without DI (such as `Sdk.CreateMeterProviderBuilder()`) cannot register services; keep the exporter reference directly in that setup. `RunMaintenanceOnce` is serialized with the background timer, works when `EnableBackgroundMaintenance = false`, reports cancellation/unexpected errors in `DuckDbMetricMaintenanceResult`, and throws `ObjectDisposedException` after the exporter has been shut down or disposed. `GetStatus()` is a non-blocking snapshot of staged rows/bytes, faulted/finalized state, and the last recorded `DuckDbMetricFailure`.
+
 ## Options
 
 All defaults live in `DuckDbMetricExporterOptions`.
@@ -112,13 +189,14 @@ All defaults live in `DuckDbMetricExporterOptions`.
 | `FlushByteThreshold` | `64 MiB` | Estimated staged payload bytes that trigger a flush; `0` disables. |
 | `MaxStagedRows` | `500,000` | Hard staging cap. Must be at least `FlushRowThreshold`. |
 | `MaxStagedBytes` | `256 MiB` | Hard estimated-byte cap used for backpressure. |
-| `PartitionByHour` | `false` | Adds an `hour=HH` level below `date=YYYY-MM-DD`. |
+| `PartitionByHour` | `false` | Adds an unpadded `hour=H` (0–23) level below `date=YYYY-MM-DD`. |
 | `IncludeExemplars` | `true` | Writes the optional `otel_exemplars` table. |
 | `CompactionInterval` | `15 min` | Background compaction/retention interval. |
 | `CompactionMinAge` | `10 min` | Minimum fragment age before compaction may rewrite it. |
 | `CompactionTargetFileBytes` | `128 MiB` | Target compacted file size; groups are formed greedily. |
 | `RetentionPeriod` | `14 days` | Expired UTC date partitions are deleted as whole directories. |
 | `EnableBackgroundMaintenance` | `true` | Enables the background timer. Startup recovery/retention still runs when false. |
+| `LoggerFactory` | `null` | Optional `ILoggerFactory`; creates an `ILogger` in category `MetricsDuck` for failure, backpressure, cleanup, and dispose diagnostics. |
 
 Byte figures are deliberately conservative estimates of staged payload size, not exact process RSS.
 
@@ -128,6 +206,7 @@ Byte figures are deliberately conservative estimates of staged payload size, not
 
 ```text
 <DataDirectory>/
+  .metricsduck.schema.json                       # dataset schema version marker
   otel_metric_points/
     date=2026-12-17/
       part-20261217T1011121234567Z-3f0c...parquet
@@ -138,7 +217,9 @@ Byte figures are deliberately conservative estimates of staged payload size, not
     date=2026-12-17/part-....parquet             # when IncludeExemplars = true
 ```
 
-All partition keys are derived from UTC timestamps.
+All partition keys are derived from UTC timestamps. Hour partitions use unpadded directory values `hour=0` through `hour=23`, so DuckDB consistently infers the Hive `hour` column as `BIGINT`.
+
+The dataset schema version is recorded in `.metricsduck.schema.json` at the root (`{"schema_version": 1}`). Startup validates the marker, rejects unsupported or invalid versions, and writes it when an existing directory has no marker. The table names, column names, and partition column names in this README are the version 1 schema contract and are also exposed as constants on `MetricsDuckSchema` (`MetricsDuckSchema.SchemaVersion`, `Tables`, `Columns`).
 
 ### `otel_metric_points`
 
@@ -156,9 +237,9 @@ For `LongSum`, `DoubleSum`, `LongGauge`, `DoubleGauge`, plus OpenTelemetry's non
 | `resource_attrs` | `MAP(VARCHAR, VARCHAR)` | Normalized resource attributes. |
 | `is_overflow` | `BOOLEAN NOT NULL` | `true` when `otel.metric.overflow = true` is present. |
 | `date` | `DATE` | Hive partition column added by `read_parquet(..., hive_partitioning = true)`. |
-| `hour` | `VARCHAR` or `BIGINT` | Additional Hive column (`'00'`–`'23'`) when `PartitionByHour = true`. DuckDB infers the type from directory values (`'08'` → `VARCHAR`, `'16'` → `BIGINT`); cast it if you need a fixed type. |
+| `hour` | `BIGINT` | Additional Hive column (`0`–`23`) when `PartitionByHour = true`. |
 
-Cardinality overflow is handled in both forms: the raw `otel.metric.overflow = 'true'` entry stays in `attributes`, and the typed `is_overflow` column is set so dashboards can exclude or highlight rolled-up points instead of silently treating them as another tag value.
+Cardinality overflow is handled in both forms in `otel_metric_points` and `otel_histograms`: the raw `otel.metric.overflow = 'true'` entry stays in `attributes`, and the typed `is_overflow` column is set so dashboards can exclude or highlight rolled-up points instead of silently treating them as another tag value.
 
 ### `otel_histograms`
 
@@ -178,6 +259,7 @@ Cardinality overflow is handled in both forms: the raw `otel.metric.overflow = '
 | `pos_offset`, `pos_counts` | `INTEGER`, `UBIGINT[]` | Positive exponential buckets. |
 | `neg_offset`, `neg_counts` | `INTEGER`, `UBIGINT[]` | `NULL`: OpenTelemetry .NET 1.22 does not publicly expose negative exponential buckets. |
 | `attributes`, `resource_attrs` | `MAP(VARCHAR, VARCHAR)` | |
+| `is_overflow` | `BOOLEAN NOT NULL` | `true` when `otel.metric.overflow = true` is present. |
 
 Histogram points with `count == 0` are **not written**. They carry no distribution information and would otherwise add all-zero rows to rate/average/quantile queries.
 
@@ -205,7 +287,7 @@ Missing exemplars (`TryGetExemplars` returning false) are normal and simply prod
 
 ## Querying from a visualization process
 
-Open a read-only DuckDB connection (in-memory or a separate `.duckdb` file) and scan the Parquet glob. DuckDB infers Hive columns such as `date` and `hour`:
+Open a read-only DuckDB connection (in-memory or a separate `.duckdb` file) and scan the Parquet glob. DuckDB infers Hive columns such as `date` (`DATE`) and, when enabled, `hour` (`BIGINT`, 0–23):
 
 ```sql
 SELECT *
@@ -355,10 +437,9 @@ For exponential histograms, use `exp_scale` and `pos_counts`/`pos_offset` instea
 
 ## Diagnostics and failure handling
 
-Failures are recorded (operation, context, and the original exception) and surfaced through the
-`System.Diagnostics.Tracing.EventSource` named **`MetricsDuck`**. Operators can observe them with an
-in-process `EventListener` or any ETW/EventPipe listener; no public API member is needed. This is a
-diagnostic channel addition only — the public API surface is unchanged.
+Failures are recorded as structured `DuckDbMetricFailure` values (operation, context, exception type and message, UTC timestamp) and exposed programmatically through `DuckDbMetricExporter.GetStatus()`. `GetStatus()` returns a non-blocking `DuckDbMetricExporterStatus` with staged rows/bytes, faulted/finalized/flush-succeeded flags, and the latest failure. Manual maintenance is available through `DuckDbMetricExporter.RunMaintenanceOnce(CancellationToken)`, returning a `DuckDbMetricMaintenanceResult`.
+
+The same diagnostics are surfaced through the `System.Diagnostics.Tracing.EventSource` named **`MetricsDuck`** (observable with an in-process `EventListener` or any ETW/EventPipe listener) and, when `DuckDbMetricExporterOptions.LoggerFactory` is set, through `Microsoft.Extensions.Logging` under the **`MetricsDuck`** logger category. Both channels cover flush failures, timeouts, cleanup/faulted-store failures, backpressure, operation failures, and failed disposal; background maintenance failures are also logged.
 
 | Event ID | Name | Level | Payload fields |
 | --- | --- | --- | --- |
@@ -427,7 +508,7 @@ The repo uses the .NET SDK's built-in NetAnalyzers plus these development-only (
 
 ## Sample application
 
-`samples/MetricsDuck.Sample` is a small ASP.NET Core order service that exports through `AddDuckDbExporter` using Delta temporality. It defines an order counter, an in-flight up/down counter, an explicit-bucket payment-duration histogram, an observable gauge, and a deliberately high-cardinality `sample.catalog.views` counter (cardinality limit 5) so the output demonstrates `is_overflow` rows. OpenTelemetry .NET exemplars are enabled with `TraceBased` filtering, so exemplar rows carry real trace and span ids from the ASP.NET Core request Activity. Reader settings are shortened for demos: export every 2 s and flush staged rows at 5 s.
+`samples/MetricsDuck.Sample` is a small ASP.NET Core order service that exports through `AddDuckDbExporter` using Delta temporality. It defines an order counter, an in-flight up/down counter, an explicit-bucket payment-duration histogram, an observable gauge, and a deliberately high-cardinality `sample.catalog.views` counter (cardinality limit 5) so the output demonstrates `is_overflow` rows. The `order.channel` tag is normalized to `web`, `mobile`, `partner`, or `other` (missing values default to `web`), and `sample.orders.created` carries a defensive cardinality limit of 24 so request bodies cannot create unbounded tag values or series. OpenTelemetry .NET exemplars are enabled with `TraceBased` filtering, so exemplar rows carry real trace and span ids from the ASP.NET Core request Activity. Reader settings are shortened for demos: export every 2 s and flush staged rows at 5 s.
 
 ```powershell
 # Terminal 1: producer + built-in traffic simulator (writes App_Data/metrics under the current directory)
@@ -451,6 +532,16 @@ Options:
 - `--data-dir <path>` overrides the output directory for both the service and `--dump` (default: `App_Data/metrics` under the current directory).
 - `--dump` opens an in-memory DuckDB connection, scans `read_parquet(..., hive_partitioning = true)` for `otel_metric_points`, `otel_histograms`, and `otel_exemplars`, and prints columns, file/row counts, rows by `metric_name`, sample rows, overflow-point count, and exemplar rows with `trace_id`. It works while the producer is running.
 
+The sample also serves a local dashboard at `/dashboard` (for example `http://localhost:5000/dashboard` when started with the default URLs):
+
+- **htmx 4.0.2** polls `/dashboard/fragment` every 5 s with the selected window (`15 minutes`, `1 hour`, `6 hours`, `24 hours`) and swaps server-rendered HTML for the status badge, KPI tiles, channel/status bars, payment-duration distribution, exemplar table, and dataset stats.
+- **Apache ECharts 6.1.0** renders the interactive request-volume (stacked by status class), latency p95 (HTTP and payment), and active-payments charts from JSON embedded in the htmx fragment, following the system light/dark color scheme.
+- Accessibility: the page opts into OS text scaling (`text-scale`), uses `light-dark()` tokens, focus-visible outlines, a skip link, semantic table markup with a scrollable region and a stacked layout under narrow container widths, chart `role="img"` descriptions, and forced-colors fallbacks.
+- Each request reads the Parquet files through a fresh in-memory DuckDB connection (read-only, no shared `.duckdb` file), so the dashboard keeps working while the producer and compaction are running. Both libraries are vendored under `samples/MetricsDuck.Sample/wwwroot/vendor/` with their license files so the sample stays offline and has no npm build step.
+- Static assets are served with `MapStaticAssets()`; `StaticWebAssetsLoader` enables the build manifest outside Development so running the built executable or `dotnet run` both serve the dashboard.
+
+`/api/dashboard?minutes=15` returns the same snapshot as JSON for scripting or tests.
+
 The sample targets `net11.0`; the library itself targets `net10.0` and `net11.0`.
 
 ## Build and test
@@ -461,7 +552,7 @@ dotnet test tests/MetricsDuck.Tests/MetricsDuck.Tests.csproj -f net11.0
 dotnet test tests/MetricsDuck.Tests/MetricsDuck.Tests.csproj -f net10.0
 ```
 
-The test suite exercises scalar/counter/gauge export and schema creation, explicit histograms with `N+1` buckets and optional min/max, exponential histograms, exemplars and cardinality overflow, age/row/byte flush triggers (including empty-batch age flushes), concurrent `Export` + `ForceFlush`, atomic flush/dispose under concurrent staging, bounded flush/dispose timeouts that do not wait on store-gate diagnostics, publish rollback salvage, truncate-failure rollback, transactional batch close/creation failure rollback and rollback-failure faulting, salvage cleanup-failure faulting/no-republish, final-flush failure diagnostics and `Dispose` terminal policy including late-policy races with successful finalization or `ForceFlush` recovery, export failure/backpressure event diagnostics, per-partition batch-delta merging and first-staged-at preservation, cross-connection `read_parquet(..., hive_partitioning = true)` queries, compaction, interrupted-compaction recovery, non-recompaction of compacted outputs, maintenance cancellation, background maintenance, retention cleanup, and the README SQL queries.
+The test suite exercises scalar/counter/gauge export and schema creation, explicit histograms with `N+1` buckets and optional min/max, exponential histograms, exemplars and cardinality overflow, age/row/byte flush triggers (including empty-batch age flushes), concurrent `Export` + `ForceFlush`, atomic flush/dispose under concurrent staging, bounded flush/dispose timeouts that do not wait on store-gate diagnostics, publish rollback salvage, truncate-failure rollback, transactional batch close/creation failure rollback and rollback-failure faulting, salvage cleanup-failure faulting/no-republish, final-flush failure diagnostics and `Dispose` terminal policy including late-policy races with successful finalization or `ForceFlush` recovery, export failure/backpressure event diagnostics, public status snapshots and maintenance results, `ILogger` diagnostics, DI registration/resolution, per-partition batch-delta merging and first-staged-at preservation, dataset schema marker validation and stable hour partition typing, cross-connection `read_parquet(..., hive_partitioning = true)` queries, compaction, interrupted-compaction recovery, non-recompaction of compacted outputs, maintenance cancellation, background maintenance, retention cleanup, and the README SQL queries.
 
 ## License
 

@@ -77,9 +77,9 @@ internal sealed class TempDirectory : IDisposable
 
 internal static class TestDb
 {
-    public const string PointsDirectory = "otel_metric_points";
-    public const string HistogramsDirectory = "otel_histograms";
-    public const string ExemplarsDirectory = "otel_exemplars";
+    public const string PointsDirectory = MetricsDuckSchema.Tables.MetricPoints;
+    public const string HistogramsDirectory = MetricsDuckSchema.Tables.Histograms;
+    public const string ExemplarsDirectory = MetricsDuckSchema.Tables.Exemplars;
 
     public static DuckDBConnection OpenInMemory()
     {

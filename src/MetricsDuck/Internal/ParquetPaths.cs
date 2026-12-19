@@ -15,7 +15,8 @@ internal static class ParquetPaths
 
         if (partition.Hour is { } hour)
         {
-            path = Path.Combine(path, string.Create(CultureInfo.InvariantCulture, $"hour={hour:00}"));
+            // Unpadded 0..23 keeps DuckDB's Hive type inference consistently BIGINT for the hour column.
+            path = Path.Combine(path, string.Create(CultureInfo.InvariantCulture, $"hour={hour}"));
         }
 
         return path;

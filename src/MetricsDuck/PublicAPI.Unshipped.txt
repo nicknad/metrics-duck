@@ -1,6 +1,39 @@
 #nullable enable
+const MetricsDuck.MetricsDuckSchema.Columns.Attributes = "attributes" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.BucketCounts = "bucket_counts" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.Count = "count" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.Date = "date" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.ExplicitBounds = "explicit_bounds" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.ExpScale = "exp_scale" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.ExpZeroCount = "exp_zero_count" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.FilteredAttributes = "filtered_attributes" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.Hour = "hour" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.InstrumentKind = "instrument_kind" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.IsOverflow = "is_overflow" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.MaxDouble = "max_double" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.MetricName = "metric_name" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.MetricUnit = "metric_unit" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.MinDouble = "min_double" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.NegCounts = "neg_counts" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.NegOffset = "neg_offset" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.PosCounts = "pos_counts" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.PosOffset = "pos_offset" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.ResourceAttrs = "resource_attrs" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.SpanId = "span_id" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.SumDouble = "sum_double" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.Temporality = "temporality" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.TraceId = "trace_id" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.TsUtc = "ts_utc" -> string!
+const MetricsDuck.MetricsDuckSchema.Columns.ValueDouble = "value_double" -> string!
+const MetricsDuck.MetricsDuckSchema.SchemaFileName = ".metricsduck.schema.json" -> string!
+const MetricsDuck.MetricsDuckSchema.SchemaVersion = 1 -> int
+const MetricsDuck.MetricsDuckSchema.Tables.Exemplars = "otel_exemplars" -> string!
+const MetricsDuck.MetricsDuckSchema.Tables.Histograms = "otel_histograms" -> string!
+const MetricsDuck.MetricsDuckSchema.Tables.MetricPoints = "otel_metric_points" -> string!
 MetricsDuck.DuckDbMetricExporter
 MetricsDuck.DuckDbMetricExporter.DuckDbMetricExporter(MetricsDuck.DuckDbMetricExporterOptions! options) -> void
+MetricsDuck.DuckDbMetricExporter.GetStatus() -> MetricsDuck.DuckDbMetricExporterStatus!
+MetricsDuck.DuckDbMetricExporter.RunMaintenanceOnce(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> MetricsDuck.DuckDbMetricMaintenanceResult!
 MetricsDuck.DuckDbMetricExporterExtensions
 MetricsDuck.DuckDbMetricExporterOptions
 MetricsDuck.DuckDbMetricExporterOptions.CompactionInterval.get -> System.TimeSpan
@@ -26,6 +59,8 @@ MetricsDuck.DuckDbMetricExporterOptions.FlushRowThreshold.get -> int
 MetricsDuck.DuckDbMetricExporterOptions.FlushRowThreshold.set -> void
 MetricsDuck.DuckDbMetricExporterOptions.IncludeExemplars.get -> bool
 MetricsDuck.DuckDbMetricExporterOptions.IncludeExemplars.set -> void
+MetricsDuck.DuckDbMetricExporterOptions.LoggerFactory.get -> Microsoft.Extensions.Logging.ILoggerFactory?
+MetricsDuck.DuckDbMetricExporterOptions.LoggerFactory.set -> void
 MetricsDuck.DuckDbMetricExporterOptions.MaxExportBatchSize.get -> int?
 MetricsDuck.DuckDbMetricExporterOptions.MaxExportBatchSize.set -> void
 MetricsDuck.DuckDbMetricExporterOptions.MaxStagedBytes.get -> long
@@ -38,6 +73,73 @@ MetricsDuck.DuckDbMetricExporterOptions.RetentionPeriod.get -> System.TimeSpan
 MetricsDuck.DuckDbMetricExporterOptions.RetentionPeriod.set -> void
 MetricsDuck.DuckDbMetricExporterOptions.TemporalityPreference.get -> OpenTelemetry.Metrics.MetricReaderTemporalityPreference
 MetricsDuck.DuckDbMetricExporterOptions.TemporalityPreference.set -> void
+MetricsDuck.DuckDbMetricExporterStatus
+MetricsDuck.DuckDbMetricExporterStatus.<Clone>$() -> MetricsDuck.DuckDbMetricExporterStatus!
+MetricsDuck.DuckDbMetricExporterStatus.Deconstruct(out int StagedRows, out long StagedBytes, out bool IsFaulted, out bool IsFinalized, out bool FinalFlushSucceeded, out MetricsDuck.DuckDbMetricFailure? LastFailure) -> void
+MetricsDuck.DuckDbMetricExporterStatus.DuckDbMetricExporterStatus(int StagedRows, long StagedBytes, bool IsFaulted, bool IsFinalized, bool FinalFlushSucceeded, MetricsDuck.DuckDbMetricFailure? LastFailure) -> void
+MetricsDuck.DuckDbMetricExporterStatus.Equals(MetricsDuck.DuckDbMetricExporterStatus? other) -> bool
+MetricsDuck.DuckDbMetricExporterStatus.FinalFlushSucceeded.get -> bool
+MetricsDuck.DuckDbMetricExporterStatus.FinalFlushSucceeded.init -> void
+MetricsDuck.DuckDbMetricExporterStatus.IsFaulted.get -> bool
+MetricsDuck.DuckDbMetricExporterStatus.IsFaulted.init -> void
+MetricsDuck.DuckDbMetricExporterStatus.IsFinalized.get -> bool
+MetricsDuck.DuckDbMetricExporterStatus.IsFinalized.init -> void
+MetricsDuck.DuckDbMetricExporterStatus.LastFailure.get -> MetricsDuck.DuckDbMetricFailure?
+MetricsDuck.DuckDbMetricExporterStatus.LastFailure.init -> void
+MetricsDuck.DuckDbMetricExporterStatus.StagedBytes.get -> long
+MetricsDuck.DuckDbMetricExporterStatus.StagedBytes.init -> void
+MetricsDuck.DuckDbMetricExporterStatus.StagedRows.get -> int
+MetricsDuck.DuckDbMetricExporterStatus.StagedRows.init -> void
+MetricsDuck.DuckDbMetricFailure
+MetricsDuck.DuckDbMetricFailure.<Clone>$() -> MetricsDuck.DuckDbMetricFailure!
+MetricsDuck.DuckDbMetricFailure.Context.get -> string!
+MetricsDuck.DuckDbMetricFailure.Context.init -> void
+MetricsDuck.DuckDbMetricFailure.Deconstruct(out string! Operation, out string! Context, out string! ExceptionType, out string! ExceptionMessage, out System.DateTimeOffset OccurredAtUtc) -> void
+MetricsDuck.DuckDbMetricFailure.DuckDbMetricFailure(string! Operation, string! Context, string! ExceptionType, string! ExceptionMessage, System.DateTimeOffset OccurredAtUtc) -> void
+MetricsDuck.DuckDbMetricFailure.Equals(MetricsDuck.DuckDbMetricFailure? other) -> bool
+MetricsDuck.DuckDbMetricFailure.ExceptionMessage.get -> string!
+MetricsDuck.DuckDbMetricFailure.ExceptionMessage.init -> void
+MetricsDuck.DuckDbMetricFailure.ExceptionType.get -> string!
+MetricsDuck.DuckDbMetricFailure.ExceptionType.init -> void
+MetricsDuck.DuckDbMetricFailure.OccurredAtUtc.get -> System.DateTimeOffset
+MetricsDuck.DuckDbMetricFailure.OccurredAtUtc.init -> void
+MetricsDuck.DuckDbMetricFailure.Operation.get -> string!
+MetricsDuck.DuckDbMetricFailure.Operation.init -> void
+MetricsDuck.DuckDbMetricMaintenanceResult
+MetricsDuck.DuckDbMetricMaintenanceResult.<Clone>$() -> MetricsDuck.DuckDbMetricMaintenanceResult!
+MetricsDuck.DuckDbMetricMaintenanceResult.Canceled.get -> bool
+MetricsDuck.DuckDbMetricMaintenanceResult.Canceled.init -> void
+MetricsDuck.DuckDbMetricMaintenanceResult.CompactedGroups.get -> int
+MetricsDuck.DuckDbMetricMaintenanceResult.CompactedGroups.init -> void
+MetricsDuck.DuckDbMetricMaintenanceResult.Deconstruct(out int CompactedGroups, out int RemovedPartitions, out int RestoredFragments, out bool Canceled, out MetricsDuck.DuckDbMetricFailure? Error) -> void
+MetricsDuck.DuckDbMetricMaintenanceResult.DuckDbMetricMaintenanceResult(int CompactedGroups, int RemovedPartitions, int RestoredFragments, bool Canceled, MetricsDuck.DuckDbMetricFailure? Error) -> void
+MetricsDuck.DuckDbMetricMaintenanceResult.Equals(MetricsDuck.DuckDbMetricMaintenanceResult? other) -> bool
+MetricsDuck.DuckDbMetricMaintenanceResult.Error.get -> MetricsDuck.DuckDbMetricFailure?
+MetricsDuck.DuckDbMetricMaintenanceResult.Error.init -> void
+MetricsDuck.DuckDbMetricMaintenanceResult.RemovedPartitions.get -> int
+MetricsDuck.DuckDbMetricMaintenanceResult.RemovedPartitions.init -> void
+MetricsDuck.DuckDbMetricMaintenanceResult.RestoredFragments.get -> int
+MetricsDuck.DuckDbMetricMaintenanceResult.RestoredFragments.init -> void
+MetricsDuck.MetricsDuckSchema
+MetricsDuck.MetricsDuckSchema.Columns
+MetricsDuck.MetricsDuckSchema.Tables
 override MetricsDuck.DuckDbMetricExporter.Export(in OpenTelemetry.Batch<OpenTelemetry.Metrics.Metric!> batch) -> OpenTelemetry.ExportResult
+override MetricsDuck.DuckDbMetricExporterStatus.Equals(object? obj) -> bool
+override MetricsDuck.DuckDbMetricExporterStatus.GetHashCode() -> int
+override MetricsDuck.DuckDbMetricExporterStatus.ToString() -> string!
+override MetricsDuck.DuckDbMetricFailure.Equals(object? obj) -> bool
+override MetricsDuck.DuckDbMetricFailure.GetHashCode() -> int
+override MetricsDuck.DuckDbMetricFailure.ToString() -> string!
+override MetricsDuck.DuckDbMetricMaintenanceResult.Equals(object? obj) -> bool
+override MetricsDuck.DuckDbMetricMaintenanceResult.GetHashCode() -> int
+override MetricsDuck.DuckDbMetricMaintenanceResult.ToString() -> string!
+static MetricsDuck.DuckDbMetricExporterExtensions.AddDuckDbExporter(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, MetricsDuck.DuckDbMetricExporterOptions! options) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
+static MetricsDuck.DuckDbMetricExporterExtensions.AddDuckDbExporter(this Microsoft.Extensions.DependencyInjection.IServiceCollection! services, System.Action<MetricsDuck.DuckDbMetricExporterOptions!>! configure) -> Microsoft.Extensions.DependencyInjection.IServiceCollection!
 static MetricsDuck.DuckDbMetricExporterExtensions.AddDuckDbExporter(this OpenTelemetry.Metrics.MeterProviderBuilder! builder, MetricsDuck.DuckDbMetricExporterOptions! options) -> OpenTelemetry.Metrics.MeterProviderBuilder!
 static MetricsDuck.DuckDbMetricExporterExtensions.AddDuckDbExporter(this OpenTelemetry.Metrics.MeterProviderBuilder! builder, System.Action<MetricsDuck.DuckDbMetricExporterOptions!>! configure) -> OpenTelemetry.Metrics.MeterProviderBuilder!
+static MetricsDuck.DuckDbMetricExporterStatus.operator !=(MetricsDuck.DuckDbMetricExporterStatus? left, MetricsDuck.DuckDbMetricExporterStatus? right) -> bool
+static MetricsDuck.DuckDbMetricExporterStatus.operator ==(MetricsDuck.DuckDbMetricExporterStatus? left, MetricsDuck.DuckDbMetricExporterStatus? right) -> bool
+static MetricsDuck.DuckDbMetricFailure.operator !=(MetricsDuck.DuckDbMetricFailure? left, MetricsDuck.DuckDbMetricFailure? right) -> bool
+static MetricsDuck.DuckDbMetricFailure.operator ==(MetricsDuck.DuckDbMetricFailure? left, MetricsDuck.DuckDbMetricFailure? right) -> bool
+static MetricsDuck.DuckDbMetricMaintenanceResult.operator !=(MetricsDuck.DuckDbMetricMaintenanceResult? left, MetricsDuck.DuckDbMetricMaintenanceResult? right) -> bool
+static MetricsDuck.DuckDbMetricMaintenanceResult.operator ==(MetricsDuck.DuckDbMetricMaintenanceResult? left, MetricsDuck.DuckDbMetricMaintenanceResult? right) -> bool

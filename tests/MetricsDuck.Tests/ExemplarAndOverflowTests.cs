@@ -136,6 +136,56 @@ public sealed class ExemplarAndOverflowTests
     }
 
     [Fact]
+    public async Task HistogramCardinalityOverflow_SetsIsOverflowAndPreservesRawTag()
+    {
+        using var temp = new TempDirectory();
+        var options = new DuckDbMetricExporterOptions
+        {
+            DataDirectory = temp.Path,
+            FlushAge = TimeSpan.FromDays(1),
+            FlushRowThreshold = 1_000_000,
+            MaxStagedRows = 2_000_000,
+            EnableBackgroundMaintenance = false,
+        };
+
+        using var exporter = new DuckDbMetricExporter(options);
+        var meterName = TestProvider.NewMeterName("histogram-overflow");
+        using var provider = TestProvider.Build(
+            meterName,
+            TestProvider.LongIntervalReader(exporter),
+            builder => builder.AddView("test.overflow_hist", new MetricStreamConfiguration { CardinalityLimit = 1 }));
+        using var meter = new Meter(meterName);
+        var histogram = meter.CreateHistogram<double>("test.overflow_hist");
+        histogram.Record(1, new KeyValuePair<string, object?>("customer", "a"));
+        histogram.Record(3, new KeyValuePair<string, object?>("customer", "b"));
+
+        Assert.True(provider.ForceFlush());
+        Assert.True(exporter.ForceFlush());
+
+        await using var reader = TestDb.OpenInMemory();
+        var scan = TestDb.ParquetScan(temp.Path, TestDb.HistogramsDirectory);
+        var rows = TestDb.Query(
+            reader,
+            $"""
+            SELECT attributes['customer'],
+                   attributes['otel.metric.overflow'],
+                   is_overflow,
+                   count,
+                   sum_double
+            FROM {scan}
+            WHERE metric_name = 'test.overflow_hist'
+            ORDER BY sum_double
+            """);
+
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(["a", null], rows.Select(r => r[0]).ToArray());
+        Assert.Equal([null, "true"], rows.Select(r => r[1]).ToArray());
+        Assert.Equal([false, true], rows.Select(r => (bool)r[2]!).ToArray());
+        Assert.Equal([1UL, 1UL], rows.Select(r => (ulong)r[3]!).ToArray());
+        Assert.Equal([1.0, 3.0], rows.Select(r => (double)r[4]!).ToArray());
+    }
+
+    [Fact]
     public async Task IncludeExemplarsFalse_OmitsExemplarsTable()
     {
         using var temp = new TempDirectory();
