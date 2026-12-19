@@ -556,6 +556,8 @@ dotnet test tests/MetricsDuck.Tests/MetricsDuck.Tests.csproj -f net11.0
 dotnet test tests/MetricsDuck.Tests/MetricsDuck.Tests.csproj -f net10.0
 ```
 
+A summary of the model-checking and systematic concurrency validation performed during development is in [`docs/design-verification.md`](docs/design-verification.md).
+
 The test suite exercises scalar/counter/gauge export and schema creation, explicit histograms with `N+1` buckets and optional min/max, exponential histograms, exemplars and cardinality overflow, age/row/byte flush triggers (including empty-batch age flushes), concurrent `Export` + `ForceFlush`, atomic flush/dispose under concurrent staging, bounded flush/dispose timeouts that do not wait on store-gate diagnostics, publish rollback salvage, truncate-failure rollback, transactional batch close/creation failure rollback and rollback-failure faulting, salvage cleanup-failure faulting/no-republish, final-flush failure diagnostics and `Dispose` terminal policy including late-policy races with successful finalization or `ForceFlush` recovery, export failure/backpressure event diagnostics, public status snapshots and maintenance results, `ILogger` diagnostics, DI registration/resolution, per-partition batch-delta merging and first-staged-at preservation, dataset schema marker validation and stable hour partition typing, exclusive single-writer lock acquisition/release/fail-fast behavior, cross-connection `read_parquet(..., hive_partitioning = true)` queries, compaction, interrupted-compaction recovery, non-recompaction of compacted outputs, maintenance cancellation, background maintenance, retention cleanup, and the README SQL queries.
 
 ## License
