@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using Microsoft.AspNetCore.Hosting.StaticWebAssets;
 using MetricsDuck;
 using MetricsDuck.Sample;
 using OpenTelemetry.Metrics;
@@ -16,6 +17,7 @@ if (dump)
 }
 
 var builder = WebApplication.CreateBuilder(args);
+StaticWebAssetsLoader.UseStaticWebAssets(builder.Environment, builder.Configuration);
 
 builder.Logging.SetMinimumLevel(LogLevel.Warning);
 builder.Logging.AddFilter("MetricsDuck.Sample", LogLevel.Information);
@@ -42,6 +44,8 @@ builder.Services.AddOpenTelemetry()
         {
             Boundaries = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000],
         })
+        // Four normalized channels × three statuses = twelve series; cap defensively.
+        .AddView(OrderMetrics.OrdersCreatedName, new MetricStreamConfiguration { CardinalityLimit = 24 })
         // Deliberately small limit so the cardinality demo metric overflows and
         // produces `otel.metric.overflow = true` / `is_overflow = true` rows.
         .AddView(OrderMetrics.CatalogViewsName, new MetricStreamConfiguration { CardinalityLimit = 5 })
@@ -56,18 +60,21 @@ builder.Services.AddOpenTelemetry()
 
 var app = builder.Build();
 
+app.MapStaticAssets();
+app.MapDashboard(dataDirectory);
+
 app.MapGet("/", () => Results.Ok(new
 {
     name = "MetricsDuck.Sample",
     dataDirectory,
-    endpoints = new[] { "POST /orders", "GET /orders/{id}", "GET /health" },
+    endpoints = new[] { "POST /orders", "GET /orders/{id}", "GET /health", "GET /dashboard" },
 }));
 
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
 app.MapPost("/orders", async (OrderRequest? request, OrderMetrics metrics) =>
 {
-    var channel = string.IsNullOrWhiteSpace(request?.Channel) ? "web" : request!.Channel!;
+    var channel = NormalizeChannel(request?.Channel);
     if (request is null || request.Amount <= 0)
     {
         metrics.RecordOrder(channel, "rejected");
@@ -119,6 +126,7 @@ app.MapGet("/orders/{id:int}", (int id, OrderMetrics metrics) =>
 });
 
 Console.WriteLine($"MetricsDuck sample writing Parquet to: {dataDirectory}");
+Console.WriteLine("Dashboard: /dashboard/");
 if (simulate)
 {
     Console.WriteLine("Traffic simulation is enabled; posting simulated orders to this process.");
@@ -126,6 +134,22 @@ if (simulate)
 
 await app.RunAsync().ConfigureAwait(false);
 return 0;
+
+static string NormalizeChannel(string? channel)
+{
+    if (string.IsNullOrWhiteSpace(channel))
+    {
+        return "web";
+    }
+
+    return channel.Trim().ToLowerInvariant() switch
+    {
+        "web" => "web",
+        "mobile" => "mobile",
+        "partner" => "partner",
+        _ => "other",
+    };
+}
 
 static bool HasFlag(string[] arguments, string flag) =>
     arguments.Contains(flag, StringComparer.OrdinalIgnoreCase);

@@ -13,6 +13,7 @@ internal sealed class OrderMetrics : IDisposable
 {
     public const string MeterName = "MetricsDuck.Sample";
     public const string ActivitySourceName = "MetricsDuck.Sample";
+    public const string OrdersCreatedName = "sample.orders.created";
     public const string PaymentDurationName = "sample.payment.duration";
     public const string CatalogViewsName = "sample.catalog.views";
 
@@ -27,7 +28,7 @@ internal sealed class OrderMetrics : IDisposable
     public OrderMetrics()
     {
         ordersCreated = meter.CreateCounter<long>(
-            "sample.orders.created",
+            OrdersCreatedName,
             unit: "{order}",
             description: "Number of simulated orders processed, tagged with channel and status.");
         paymentsInFlight = meter.CreateUpDownCounter<long>(

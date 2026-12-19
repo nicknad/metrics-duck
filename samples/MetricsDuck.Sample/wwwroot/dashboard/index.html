@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="text-scale" content="scale">
+  <title>MetricsDuck Sample Dashboard</title>
+  <link rel="stylesheet" href="/dashboard/dashboard.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to dashboard</a>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">◧</div>
+      <div>
+        <h1>MetricsDuck <span>Sample</span></h1>
+        <p class="subtitle">OpenTelemetry metrics → DuckDB staging → Parquet</p>
+      </div>
+    </div>
+    <form id="controls" class="controls"
+          hx-get="/dashboard/fragment"
+          hx-target="#dashboard-live"
+          hx-swap="innerHTML"
+          hx-trigger="change, submit">
+      <div class="control">
+        <label for="window-select">Window</label>
+        <select id="window-select" name="minutes">
+          <option value="15">15 minutes</option>
+          <option value="60">1 hour</option>
+          <option value="360">6 hours</option>
+          <option value="1440">24 hours</option>
+        </select>
+      </div>
+      <button type="submit" class="btn">Refresh</button>
+    </form>
+  </header>
+
+  <main id="main-content" class="page" tabindex="-1">
+    <div id="dashboard-live"
+         hx-get="/dashboard/fragment"
+         hx-trigger="load, every 5s"
+         hx-target="this"
+         hx-swap="innerHTML"
+         hx-include="#controls">
+      <div class="loading-card">Loading dashboard…</div>
+    </div>
+    <noscript>
+      <p class="loading-card">The MetricsDuck sample dashboard needs JavaScript enabled to load live panels.</p>
+    </noscript>
+  </main>
+
+  <script src="/vendor/echarts-6.1.0.min.js"></script>
+  <script src="/vendor/htmx-4.0.2.min.js"></script>
+  <script src="/dashboard/dashboard.js"></script>
+</body>
+</html>
