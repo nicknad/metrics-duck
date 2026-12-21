@@ -39,6 +39,22 @@ ParquetMaintenanceService (out of band)
 
 Every mutating operation on staging is serialized, so concurrent `Export`, `ForceFlush`, shutdown, and background maintenance calls are thread-safe. Staging is bounded by `MaxStagedRows` and `MaxStagedBytes`; when a flush fails or cannot make room, the incoming batch is rejected with `ExportResult.Failure` instead of growing memory without bound. Rejections record a clear `LastFailure` reason and emit an `ExportBackpressure` event with batch/staged row and byte counts.
 
+## Installation
+
+Install the package with the .NET CLI:
+
+```powershell
+dotnet add package MetricsDuck --version 0.1.0
+```
+
+Or add a package reference directly:
+
+```xml
+<PackageReference Include="MetricsDuck" Version="0.1.0" />
+```
+
+The hosting setup example below also requires `OpenTelemetry.Extensions.Hosting`.
+
 ## Setup
 
 ### ASP.NET Core / generic host (recommended)

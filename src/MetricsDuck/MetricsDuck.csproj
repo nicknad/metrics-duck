@@ -10,11 +10,14 @@
     <IsPackable>true</IsPackable>
     <PackageId>MetricsDuck</PackageId>
     <Version>0.1.0</Version>
-    <Authors>MetricsDuck</Authors>
+    <Authors>nicknad</Authors>
     <Description>OpenTelemetry metric exporter that stages metrics in embedded DuckDB and writes immutable, hive-partitioned Parquet files.</Description>
     <PackageTags>opentelemetry;metrics;duckdb;parquet</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/nicknad/metrics-duck</PackageProjectUrl>
+    <Copyright>Copyright (c) 2026 nicknad</Copyright>
+    <PackageReleaseNotes>Initial 0.1.0 release.</PackageReleaseNotes>
     <RepositoryUrl>https://github.com/nicknad/metrics-duck</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
