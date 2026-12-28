@@ -70,7 +70,29 @@ public sealed class MaintenanceCoordinationTests
         var gate = new object();
         using var service = new ParquetMaintenanceService(options, gate);
 
-        Monitor.Enter(gate);
+        // Monitor is thread-affine, so hold the gate on a dedicated thread and release it
+        // through an event rather than exiting it on a continuation thread after an await.
+        using var gateEntered = new ManualResetEventSlim();
+        using var releaseGate = new ManualResetEventSlim();
+        var gateHolder = new Thread(() =>
+        {
+            Monitor.Enter(gate);
+            try
+            {
+                gateEntered.Set();
+                releaseGate.Wait();
+            }
+            finally
+            {
+                Monitor.Exit(gate);
+            }
+        })
+        {
+            IsBackground = true,
+        };
+
+        gateHolder.Start();
+        Assert.True(gateEntered.Wait(TimeSpan.FromSeconds(2)));
         try
         {
             using (var fileGateCancellation = new CancellationTokenSource())
@@ -98,17 +120,14 @@ public sealed class MaintenanceCoordinationTests
                 Assert.False(firstPass.IsCompleted);
             }
 
-            Monitor.Exit(gate);
-            gate = null!;
+            releaseGate.Set();
             var firstResult = await firstPass.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.False(firstResult.Canceled);
         }
         finally
         {
-            if (gate is not null)
-            {
-                Monitor.Exit(gate);
-            }
+            releaseGate.Set();
+            Assert.True(gateHolder.Join(TimeSpan.FromSeconds(5)));
         }
 
         service.RequestStop();

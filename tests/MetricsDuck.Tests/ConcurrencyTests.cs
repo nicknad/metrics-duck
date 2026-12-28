@@ -14,7 +14,7 @@ public sealed class ConcurrencyTests
         {
             DataDirectory = temp.Path,
             FlushAge = TimeSpan.FromHours(1),
-            FlushRowThreshold = 50,
+            FlushRowThreshold = 6,
             MaxStagedRows = 100,
             EnableBackgroundMaintenance = false,
         };
@@ -37,6 +37,14 @@ public sealed class ConcurrencyTests
         const int workerCount = 6;
         const int incrementsPerWorker = 250;
         const int expectedTotal = workerCount * incrementsPerWorker;
+
+        // Pre-create every series before the periodic reader starts collecting so the
+        // delta reader is not racing first-use MetricPoint creation while verifying
+        // the exporter's concurrent Export/ForceFlush behavior.
+        for (var worker = 0; worker < workerCount; worker++)
+        {
+            counter.Add(0, new KeyValuePair<string, object?>("worker", worker));
+        }
 
 #pragma warning disable IDISP013 // All background tasks are awaited after cancellation before this using scope exits.
         using var cancellation = new CancellationTokenSource();
@@ -67,7 +75,7 @@ public sealed class ConcurrencyTests
                     counter.Add(1, new KeyValuePair<string, object?>("worker", worker));
                     if (i % 25 == 0)
                     {
-                        Thread.Sleep(2);
+                        Thread.Sleep(5);
                     }
                 }
             }))
@@ -81,6 +89,7 @@ public sealed class ConcurrencyTests
 
         Assert.True(provider.ForceFlush(30_000));
         Assert.True(exporter.ForceFlush());
+        Assert.Null(exporter.GetStatus().LastFailure);
 
         await using var queryConnection = TestDb.OpenInMemory();
         var scan = TestDb.ParquetScan(temp.Path, TestDb.PointsDirectory);

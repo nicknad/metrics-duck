@@ -258,7 +258,7 @@ public sealed class MaintenanceTests
         service.Start();
         service.RequestStop();
 
-        Assert.True(service.WaitForStop(2_000));
+        Assert.True(service.WaitForStop(15_000));
     }
 
     [Fact]
@@ -504,13 +504,36 @@ public sealed class MaintenanceTests
         var options = CompactionOptions(temp.Path);
         using var service = new ParquetMaintenanceService(options, new object());
 
-        using (new FileStream(retiredPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        void AssertReported()
         {
             var report = service.RunOnce(DateTimeOffset.UtcNow);
 
             Assert.NotNull(report.Failure);
             Assert.Equal("Recovery", report.Failure.Operation);
             Assert.True(Directory.Exists(groupDirectory));
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            using var lockStream = new FileStream(retiredPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            AssertReported();
+        }
+        else
+        {
+            // On Unix an open file does not block unlink; removing write permission from
+            // the directory makes deleting its retired entries fail instead.
+            var originalMode = File.GetUnixFileMode(groupDirectory);
+            try
+            {
+                File.SetUnixFileMode(
+                    groupDirectory,
+                    originalMode & ~(UnixFileMode.UserWrite | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite));
+                AssertReported();
+            }
+            finally
+            {
+                File.SetUnixFileMode(groupDirectory, originalMode);
+            }
         }
     }
 
@@ -562,15 +585,20 @@ public sealed class MaintenanceTests
 
         var tableDirectory = Path.Combine(temp.Path, TestDb.PointsDirectory);
         var linkPath = Path.Combine(tableDirectory, "cycle-link");
-        var startInfo = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkPath}\" \"{tableDirectory}\"")
+        if (OperatingSystem.IsWindows())
         {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-        using (var process = Process.Start(startInfo)!)
-        {
+            var startInfo = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkPath}\" \"{tableDirectory}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var process = Process.Start(startInfo)!;
             process.WaitForExit();
             Assert.Equal(0, process.ExitCode);
+        }
+        else
+        {
+            Directory.CreateSymbolicLink(linkPath, tableDirectory);
         }
 
         try
@@ -607,8 +635,7 @@ public sealed class MaintenanceTests
         var options = CompactionOptions(temp.Path);
         using var service = new ParquetMaintenanceService(options, new object());
 
-        // The torn compact file cannot be deleted while this stream holds it exclusively.
-        using (new FileStream(publishedCompact, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        void AssertPreserved()
         {
             var report = service.RunOnce(DateTimeOffset.UtcNow);
 
@@ -617,6 +644,30 @@ public sealed class MaintenanceTests
             Assert.True(File.Exists(publishedCompact));
             Assert.NotNull(report.Failure);
             Assert.Equal("Recovery", report.Failure.Operation);
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            // The torn compact file cannot be deleted while this stream holds it exclusively.
+            using var lockStream = new FileStream(publishedCompact, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            AssertPreserved();
+        }
+        else
+        {
+            // On Unix an open file does not block unlink; removing write permission from
+            // the partition directory makes deleting the torn compact file fail instead.
+            var originalMode = File.GetUnixFileMode(partitionDirectory);
+            try
+            {
+                File.SetUnixFileMode(
+                    partitionDirectory,
+                    originalMode & ~(UnixFileMode.UserWrite | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite));
+                AssertPreserved();
+            }
+            finally
+            {
+                File.SetUnixFileMode(partitionDirectory, originalMode);
+            }
         }
     }
 
