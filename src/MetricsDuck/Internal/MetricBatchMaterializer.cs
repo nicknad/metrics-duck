@@ -11,7 +11,12 @@ namespace MetricsDuck.Internal;
 /// </summary>
 internal static class MetricBatchMaterializer
 {
-    public static MetricBatch Materialize(in Batch<Metric> batch, Resource resource, bool includeExemplars)
+    public static MetricBatch Materialize(
+        in Batch<Metric> batch,
+        Resource resource,
+        bool includeExemplars,
+        bool partitionByHour = false,
+        bool precomputeMetadata = false)
     {
         var target = new MetricBatch();
         var resourceTags = AttributeNormalizer.Copy(resource);
@@ -37,38 +42,53 @@ internal static class MetricBatchMaterializer
                 switch (metricType)
                 {
                     case MetricType.LongSum or MetricType.LongSumNonMonotonic:
-                        target.Add(CreatePoint(metric, timestamp, instrumentKind, temporality, point.GetSumLong(), tags, resourceTags, isOverflow));
+                        AddPoint(target, CreatePoint(metric, timestamp, instrumentKind, temporality, point.GetSumLong(), tags, resourceTags, isOverflow), timestamp, partitionByHour, precomputeMetadata);
                         break;
 
                     case MetricType.DoubleSum or MetricType.DoubleSumNonMonotonic:
-                        target.Add(CreatePoint(metric, timestamp, instrumentKind, temporality, point.GetSumDouble(), tags, resourceTags, isOverflow));
+                        AddPoint(target, CreatePoint(metric, timestamp, instrumentKind, temporality, point.GetSumDouble(), tags, resourceTags, isOverflow), timestamp, partitionByHour, precomputeMetadata);
                         break;
 
                     case MetricType.LongGauge:
-                        target.Add(CreatePoint(metric, timestamp, instrumentKind, temporality, point.GetGaugeLastValueLong(), tags, resourceTags, isOverflow));
+                        AddPoint(target, CreatePoint(metric, timestamp, instrumentKind, temporality, point.GetGaugeLastValueLong(), tags, resourceTags, isOverflow), timestamp, partitionByHour, precomputeMetadata);
                         break;
 
                     case MetricType.DoubleGauge:
-                        target.Add(CreatePoint(metric, timestamp, instrumentKind, temporality, point.GetGaugeLastValueDouble(), tags, resourceTags, isOverflow));
+                        AddPoint(target, CreatePoint(metric, timestamp, instrumentKind, temporality, point.GetGaugeLastValueDouble(), tags, resourceTags, isOverflow), timestamp, partitionByHour, precomputeMetadata);
                         break;
 
                     case MetricType.Histogram:
-                        collectExemplars = AppendExplicitHistogram(target, metric, timestamp, temporality, in point, tags, resourceTags, isOverflow);
+                        collectExemplars = AppendExplicitHistogram(target, metric, timestamp, temporality, in point, tags, resourceTags, isOverflow, partitionByHour, precomputeMetadata);
                         break;
 
                     case MetricType.ExponentialHistogram:
-                        collectExemplars = AppendExponentialHistogram(target, metric, timestamp, temporality, in point, tags, resourceTags, isOverflow);
+                        collectExemplars = AppendExponentialHistogram(target, metric, timestamp, temporality, in point, tags, resourceTags, isOverflow, partitionByHour, precomputeMetadata);
                         break;
                 }
 
                 if (includeExemplars && collectExemplars)
                 {
-                    AppendExemplars(target, metric.Name, metricType, in point);
+                    AppendExemplars(target, metric.Name, metricType, in point, partitionByHour, precomputeMetadata);
                 }
             }
         }
 
         return target;
+    }
+
+    private static void AddPoint(
+        MetricBatch target,
+        MetricPointRecord record,
+        DateTimeOffset timestamp,
+        bool partitionByHour,
+        bool precomputeMetadata)
+    {
+        if (precomputeMetadata)
+        {
+            record.Partition = PartitionKey.From(MetricTable.MetricPoints, timestamp, partitionByHour);
+        }
+
+        target.Add(record);
     }
 
     private static bool IsSupported(MetricType metricType) => metricType is
@@ -120,7 +140,9 @@ internal static class MetricBatchMaterializer
         in MetricPoint point,
         (string[] Keys, string[] Values) tags,
         (string[] Keys, string[] Values) resourceTags,
-        bool isOverflow)
+        bool isOverflow,
+        bool partitionByHour,
+        bool precomputeMetadata)
     {
         var count = point.GetHistogramCount();
         if (count == 0)
@@ -152,7 +174,7 @@ internal static class MetricBatchMaterializer
             bucketCounts.Add((ulong)bucket.BucketCount);
         }
 
-        target.Add(new HistogramRecord(
+        var explicitRecord = new HistogramRecord(
             timestamp,
             metric.Name,
             metric.Unit,
@@ -173,7 +195,8 @@ internal static class MetricBatchMaterializer
             tags.Values,
             resourceTags.Keys,
             resourceTags.Values,
-            isOverflow));
+            isOverflow);
+        AddHistogram(target, explicitRecord, timestamp, partitionByHour, precomputeMetadata);
 
         return true;
     }
@@ -186,7 +209,9 @@ internal static class MetricBatchMaterializer
         in MetricPoint point,
         (string[] Keys, string[] Values) tags,
         (string[] Keys, string[] Values) resourceTags,
-        bool isOverflow)
+        bool isOverflow,
+        bool partitionByHour,
+        bool precomputeMetadata)
     {
         var count = point.GetHistogramCount();
         if (count == 0)
@@ -212,7 +237,7 @@ internal static class MetricBatchMaterializer
 
         // OpenTelemetry .NET does not publicly expose negative exponential buckets (or their offset),
         // so neg_offset/neg_counts remain NULL. The zero bucket is preserved in exp_zero_count.
-        target.Add(new HistogramRecord(
+        var exponentialRecord = new HistogramRecord(
             timestamp,
             metric.Name,
             metric.Unit,
@@ -233,12 +258,34 @@ internal static class MetricBatchMaterializer
             tags.Values,
             resourceTags.Keys,
             resourceTags.Values,
-            isOverflow));
+            isOverflow);
+        AddHistogram(target, exponentialRecord, timestamp, partitionByHour, precomputeMetadata);
 
         return true;
     }
 
-    private static void AppendExemplars(MetricBatch target, string metricName, MetricType metricType, in MetricPoint point)
+    private static void AddHistogram(
+        MetricBatch target,
+        HistogramRecord record,
+        DateTimeOffset timestamp,
+        bool partitionByHour,
+        bool precomputeMetadata)
+    {
+        if (precomputeMetadata)
+        {
+            record.Partition = PartitionKey.From(MetricTable.Histograms, timestamp, partitionByHour);
+        }
+
+        target.Add(record);
+    }
+
+    private static void AppendExemplars(
+        MetricBatch target,
+        string metricName,
+        MetricType metricType,
+        in MetricPoint point,
+        bool partitionByHour,
+        bool precomputeMetadata)
     {
         if (!point.TryGetExemplars(out var exemplars))
         {
@@ -253,15 +300,21 @@ internal static class MetricBatchMaterializer
             var traceId = exemplar.TraceId == default ? null : exemplar.TraceId.ToHexString();
             var spanId = exemplar.SpanId == default ? null : exemplar.SpanId.ToHexString();
             var value = usesLongValue ? exemplar.LongValue : exemplar.DoubleValue;
-
-            target.Add(new ExemplarRecord(
-                exemplar.Timestamp.ToUniversalTime(),
+            var exemplarTimestamp = exemplar.Timestamp.ToUniversalTime();
+            var record = new ExemplarRecord(
+                exemplarTimestamp,
                 metricName,
                 value,
                 traceId,
                 spanId,
                 filteredTags.Keys,
-                filteredTags.Values));
+                filteredTags.Values);
+            if (precomputeMetadata)
+            {
+                record.Partition = PartitionKey.From(MetricTable.Exemplars, exemplarTimestamp, partitionByHour);
+            }
+
+            target.Add(record);
         }
     }
 }

@@ -61,6 +61,41 @@ public sealed class OptionsAndStoreTests
     }
 
     [Fact]
+    public void Exporter_RejectsGlobCharactersInDataDirectory()
+    {
+        var options = new DuckDbMetricExporterOptions
+        {
+            DataDirectory = Path.Combine(Path.GetTempPath(), "metrics[2026]"),
+        };
+
+#pragma warning disable IDISP004 // Constructor is expected to throw before returning a disposable instance.
+        var ex = Assert.Throws<ArgumentException>(() =>
+        {
+            _ = new DuckDbMetricExporter(options);
+        });
+#pragma warning restore IDISP004
+
+        Assert.Equal("DataDirectory", ex.ParamName);
+    }
+
+    [Fact]
+    public void Exporter_RejectsCompactionIntervalBeyondTimerCapacity()
+    {
+        var options = new DuckDbMetricExporterOptions
+        {
+            DataDirectory = Path.GetTempPath(),
+            CompactionInterval = TimeSpan.FromDays(60),
+        };
+
+#pragma warning disable IDISP004 // Constructor is expected to throw before returning a disposable instance.
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+        {
+            _ = new DuckDbMetricExporter(options);
+        });
+#pragma warning restore IDISP004
+    }
+
+    [Fact]
     public void Store_RowBudgetFlushesExistingRowsBeforeBackpressure_AndRejectsOversizedBatch()
     {
         using var temp = new TempDirectory();
@@ -155,6 +190,71 @@ public sealed class OptionsAndStoreTests
             store.StageAndMaybeFlush(new MetricBatch(), stagedAt.AddSeconds(31)));
         Assert.Equal(0, store.StagedRowCount);
         Assert.Equal(1, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+    }
+
+    [Fact]
+    public void Store_ArrowMapStaging_StagesAllTablesAndFlushes()
+    {
+        using var temp = new TempDirectory();
+        var options = new DuckDbMetricExporterOptions
+        {
+            DataDirectory = temp.Path,
+            FlushAge = TimeSpan.FromHours(1),
+            FlushRowThreshold = 1_000_000,
+            MaxStagedRows = 2_000_000,
+            FlushByteThreshold = 0,
+            EnableBackgroundMaintenance = false,
+            UseArrowMapStaging = true,
+        };
+
+        var now = DateTimeOffset.UtcNow;
+        using var store = new DuckDbMetricStore(options);
+        var batch = CreateBatch(3, now);
+        batch.Add(new HistogramRecord(
+            now,
+            "h",
+            MetricUnit: null,
+            "Cumulative",
+            Count: 2,
+            Sum: 3.0,
+            Min: 1.0,
+            Max: 2.0,
+            ExplicitBounds: [1.0, 2.0],
+            BucketCounts: [1UL, 1UL, 0UL],
+            ExpScale: null,
+            ExpZeroCount: null,
+            PosOffset: null,
+            PosCounts: null,
+            NegOffset: null,
+            NegCounts: null,
+            AttributeKeys: ["k"],
+            AttributeValues: ["v"],
+            ResourceKeys: [],
+            ResourceValues: [],
+            IsOverflow: false));
+        batch.Add(new ExemplarRecord(
+            now,
+            "m",
+            Value: 1.0,
+            TraceId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            SpanId: "bbbbbbbbbbbbbbbb",
+            FilteredKeys: ["dropped"],
+            FilteredValues: ["x"]));
+
+        Assert.Equal(StageStatus.Success, store.StageAndMaybeFlush(batch, now));
+        Assert.Equal(5, store.StagedRowCount);
+
+        store.Flush();
+
+        Assert.Equal(0, store.StagedRowCount);
+        Assert.Equal(1, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+        Assert.Equal(1, TestDb.CountParquetFiles(temp.Path, TestDb.HistogramsDirectory));
+        Assert.Equal(1, TestDb.CountParquetFiles(temp.Path, TestDb.ExemplarsDirectory));
+
+        using var reader = TestDb.OpenInMemory();
+        Assert.Equal(3L, TestDb.ScalarLong(reader, $"SELECT COUNT(*) FROM {TestDb.ParquetScan(temp.Path, TestDb.PointsDirectory)}"));
+        Assert.Equal(1L, TestDb.ScalarLong(reader, $"SELECT COUNT(*) FROM {TestDb.ParquetScan(temp.Path, TestDb.HistogramsDirectory)}"));
+        Assert.Equal(1L, TestDb.ScalarLong(reader, $"SELECT COUNT(*) FROM {TestDb.ParquetScan(temp.Path, TestDb.ExemplarsDirectory)}"));
     }
 
     private static MetricBatch CreateBatch(int rows, DateTimeOffset timestamp)

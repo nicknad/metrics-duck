@@ -1,4 +1,5 @@
 using System.Runtime.ExceptionServices;
+using Apache.Arrow;
 using DuckDB.NET.Data;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -9,6 +10,8 @@ internal enum StageStatus
 {
     Success,
     Backpressure,
+    FlushRequested,
+    StagedFlushRequested,
 }
 
 /// <summary>
@@ -16,15 +19,17 @@ internal enum StageStatus
 /// publishes immutable fragments. All members are thread-safe. The staging database file is never
 /// opened by any other process, which is what keeps readers free of DuckDB file-lock contention.
 /// </summary>
-internal sealed class DuckDbMetricStore : IDisposable
+internal sealed class DuckDbMetricStore : IMetricStagingStore
 {
     private const string MetricPointsTable = "stage_metric_points";
     private const string HistogramsTable = "stage_histograms";
     private const string ExemplarsTable = "stage_exemplars";
 
     private readonly Lock gate = new();
-    private readonly object fileGate = new();
+    private readonly object fileGate;
     private readonly DuckDbMetricExporterOptions options;
+    private readonly bool useArrowMapStaging;
+    private readonly bool deferFlush;
     private readonly string dataDirectory;
     private readonly DuckDBConnection connection;
     private readonly ILogger logger;
@@ -44,12 +49,17 @@ internal sealed class DuckDbMetricStore : IDisposable
     public DuckDbMetricStore(
         DuckDbMetricExporterOptions options,
         ILogger? logger = null,
-        DataDirectoryWriterLock? writerLock = null)
+        DataDirectoryWriterLock? writerLock = null,
+        object? sharedFileGate = null,
+        bool deferFlush = false)
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
 
         this.options = options;
+        this.useArrowMapStaging = options.UseArrowMapStaging;
+        this.fileGate = sharedFileGate ?? new object();
+        this.deferFlush = deferFlush;
         this.logger = logger ?? NullLogger.Instance;
         this.dataDirectory = Path.GetFullPath(options.DataDirectory);
         Directory.CreateDirectory(this.dataDirectory);
@@ -62,7 +72,19 @@ internal sealed class DuckDbMetricStore : IDisposable
             try
             {
                 this.connection.Open();
-                DuckDbSql.Execute(this.connection, BuildSchemaSql(includeExemplars: options.IncludeExemplars));
+                if (options.CopyExperiment is { } copyExperiment)
+                {
+                    foreach (var statement in copyExperiment.BuildConnectionSetupStatements())
+                    {
+                        DuckDbSql.Execute(this.connection, statement);
+                    }
+                }
+
+                DuckDbSql.Execute(
+                    this.connection,
+                    this.useArrowMapStaging
+                        ? BuildArrowMapSchemaSql(includeExemplars: options.IncludeExemplars)
+                        : BuildSchemaSql(includeExemplars: options.IncludeExemplars));
             }
             catch
             {
@@ -79,7 +101,7 @@ internal sealed class DuckDbMetricStore : IDisposable
 
     public object FileGate => this.fileGate;
 
-    internal int StagedRowCount
+    public int StagedRowCount
     {
         get
         {
@@ -90,7 +112,7 @@ internal sealed class DuckDbMetricStore : IDisposable
         }
     }
 
-    internal long StagedBytes
+    public long StagedBytes
     {
         get
         {
@@ -103,11 +125,11 @@ internal sealed class DuckDbMetricStore : IDisposable
 
     // Non-blocking snapshots for diagnostics emitted while another thread may hold the staging gate
     // (for example, during a long-running COPY).
-    internal int StagedRowCountSnapshot => checked((int)Volatile.Read(ref this.stagedRows));
+    public int StagedRowCountSnapshot => checked((int)Volatile.Read(ref this.stagedRows));
 
-    internal long StagedBytesSnapshot => Volatile.Read(ref this.stagedBytes);
+    public long StagedBytesSnapshot => Volatile.Read(ref this.stagedBytes);
 
-    internal FailureInfo? LastFailure => Volatile.Read(ref this.lastFailure);
+    public FailureInfo? LastFailure => Volatile.Read(ref this.lastFailure);
 
     internal Exception? LastError => this.LastFailure?.Exception;
 
@@ -115,9 +137,9 @@ internal sealed class DuckDbMetricStore : IDisposable
 
     internal Exception? FaultError => Volatile.Read(ref this.faultError);
 
-    internal bool IsFaulted => Volatile.Read(ref this.faultError) is not null;
+    public bool IsFaulted => Volatile.Read(ref this.faultError) is not null;
 
-    internal bool IsDisposed
+    public bool IsDisposed
     {
         get
         {
@@ -132,64 +154,109 @@ internal sealed class DuckDbMetricStore : IDisposable
     {
         ArgumentNullException.ThrowIfNull(batch);
 
+        var waitStart = MetricsDuckProfiler.Timestamp();
         lock (this.gate)
         {
-            ObjectDisposedException.ThrowIf(this.disposed || this.acceptanceClosed, this);
-            this.ThrowIfFaultedLocked();
-
-            if (batch.IsEmpty)
-            {
-                // Periodic readers still call Export for empty collections. Honor the age trigger
-                // for rows that were staged by an earlier export even when no new rows arrive.
-                if (this.IsFlushDue(now))
-                {
-                    this.FlushFromStageLocked("empty-batch-age-flush");
-                }
-
-                return StageStatus.Success;
-            }
-
-            if (!this.HasCapacity(batch))
-            {
-                if (this.stagedRows > 0)
-                {
-                    // Make room before applying backpressure. If this flush fails, the exception propagates
-                    // and the incoming batch is not appended.
-                    this.FlushFromStageLocked("capacity-pressure-flush");
-                }
-
-                if (!this.HasCapacity(batch))
-                {
-                    return StageStatus.Backpressure;
-                }
-            }
-
+            MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.StoreGateWait, waitStart);
+            var heldStart = MetricsDuckProfiler.Timestamp();
             try
             {
-                this.AppendBatchLocked(batch, now);
+                return this.StageAndMaybeFlushLocked(batch, now);
             }
-            catch (Exception ex)
+            finally
             {
-                // AppendBatchLocked rolls back its batch transaction and leaves no staged rows or
-                // counters behind. Drop any partially created appender so the next export or flush
-                // starts clean. A rollback failure already recorded the primary fault and emitted
-                // CleanupFailed, so keep that diagnostic intact instead of overwriting it.
-                this.DiscardAppendersLocked();
-                if (!this.IsFaulted)
-                {
-                    this.RecordFailureLocked("StageAndMaybeFlush", "batch-append-failed", ex, isTimeout: false);
-                }
-
-                throw;
+                MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.StoreGateHeld, heldStart);
             }
+        }
+    }
 
+    private StageStatus StageAndMaybeFlushLocked(MetricBatch batch, DateTimeOffset now)
+    {
+        ObjectDisposedException.ThrowIf(this.disposed || this.acceptanceClosed, this);
+        this.ThrowIfFaultedLocked();
+
+        if (batch.IsEmpty)
+        {
+            // Periodic readers still call Export for empty collections. Honor the age trigger
+            // for rows that were staged by an earlier export even when no new rows arrive.
             if (this.IsFlushDue(now))
             {
-                this.FlushFromStageLocked("threshold-flush");
+                if (this.deferFlush)
+                {
+                    return StageStatus.FlushRequested;
+                }
+
+                this.FlushFromStageLocked("empty-batch-age-flush");
             }
 
             return StageStatus.Success;
         }
+
+        if (!this.HasCapacity(batch))
+        {
+            if (this.stagedRows > 0)
+            {
+                if (this.deferFlush)
+                {
+                    return StageStatus.FlushRequested;
+                }
+
+                // Make room before applying backpressure. If this flush fails, the exception propagates
+                // and the incoming batch is not appended.
+                this.FlushFromStageLocked("capacity-pressure-flush");
+            }
+
+            if (!this.HasCapacity(batch))
+            {
+                return StageStatus.Backpressure;
+            }
+        }
+
+        try
+        {
+            var appendStart = MetricsDuckProfiler.Timestamp();
+            try
+            {
+                if (this.useArrowMapStaging)
+                {
+                    this.AppendArrowBatchLocked(batch, now);
+                }
+                else
+                {
+                    this.AppendBatchLocked(batch, now);
+                }
+            }
+            finally
+            {
+                MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendTotal, appendStart);
+            }
+        }
+        catch (Exception ex)
+        {
+            // AppendBatchLocked rolls back its batch transaction and leaves no staged rows or
+            // counters behind. Drop any partially created appender so the next export or flush
+            // starts clean. A rollback failure already recorded the primary fault and emitted
+            // CleanupFailed, so keep that diagnostic intact instead of overwriting it.
+            this.DiscardAppendersLocked();
+            if (!this.IsFaulted)
+            {
+                this.RecordFailureLocked("StageAndMaybeFlush", "batch-append-failed", ex, isTimeout: false);
+            }
+
+            throw;
+        }
+
+        if (this.IsFlushDue(now))
+        {
+            if (this.deferFlush)
+            {
+                return StageStatus.StagedFlushRequested;
+            }
+
+            this.FlushFromStageLocked("threshold-flush");
+        }
+
+        return StageStatus.Success;
     }
 
     public void Flush()
@@ -348,7 +415,7 @@ internal sealed class DuckDbMetricStore : IDisposable
     /// Closes staging acceptance and captures the counts abandoned by the failed-dispose terminal
     /// policy under one lock acquisition, so no export can stage between the snapshot and disposal.
     /// </summary>
-    internal void CloseForTerminalDispose(out long stagedRows, out long stagedBytes, out bool storeFaulted)
+    public void CloseForTerminalDispose(out long stagedRows, out long stagedBytes, out bool storeFaulted)
     {
         lock (this.gate)
         {
@@ -444,6 +511,64 @@ internal sealed class DuckDbMetricStore : IDisposable
         return sql;
     }
 
+    private static string BuildArrowMapSchemaSql(bool includeExemplars)
+    {
+        var sql = $"""
+            SET TimeZone = 'UTC';
+
+            CREATE TABLE {MetricPointsTable} (
+                ts_utc TIMESTAMPTZ NOT NULL,
+                metric_name VARCHAR NOT NULL,
+                metric_unit VARCHAR,
+                instrument_kind VARCHAR NOT NULL,
+                temporality VARCHAR,
+                value_double DOUBLE NOT NULL,
+                attributes MAP(VARCHAR, VARCHAR),
+                resource_attrs MAP(VARCHAR, VARCHAR),
+                is_overflow BOOLEAN NOT NULL
+            );
+
+            CREATE TABLE {HistogramsTable} (
+                ts_utc TIMESTAMPTZ NOT NULL,
+                metric_name VARCHAR NOT NULL,
+                metric_unit VARCHAR,
+                temporality VARCHAR,
+                count UBIGINT NOT NULL,
+                sum_double DOUBLE NOT NULL,
+                min_double DOUBLE,
+                max_double DOUBLE,
+                explicit_bounds DOUBLE[],
+                bucket_counts UBIGINT[],
+                exp_scale INTEGER,
+                exp_zero_count UBIGINT,
+                pos_offset INTEGER,
+                pos_counts UBIGINT[],
+                neg_offset INTEGER,
+                neg_counts UBIGINT[],
+                attributes MAP(VARCHAR, VARCHAR),
+                resource_attrs MAP(VARCHAR, VARCHAR),
+                is_overflow BOOLEAN NOT NULL
+            );
+            """;
+
+        if (includeExemplars)
+        {
+            sql += $"""
+
+                CREATE TABLE {ExemplarsTable} (
+                    ts_utc TIMESTAMPTZ NOT NULL,
+                    metric_name VARCHAR NOT NULL,
+                    value_double DOUBLE NOT NULL,
+                    trace_id VARCHAR,
+                    span_id VARCHAR,
+                    filtered_attributes MAP(VARCHAR, VARCHAR)
+                );
+                """;
+        }
+
+        return sql;
+    }
+
     private bool HasCapacity(MetricBatch batch)
     {
         return this.stagedRows + batch.TotalRows <= this.options.MaxStagedRows
@@ -470,7 +595,7 @@ internal sealed class DuckDbMetricStore : IDisposable
         return this.firstStagedAt is { } first && now - first >= this.options.FlushAge;
     }
 
-    private Appenders EnsureAppendersLocked()
+    private Appenders EnsureAppendersLocked(MetricBatch batch)
     {
         if (this.appenders is not null)
         {
@@ -481,12 +606,21 @@ internal sealed class DuckDbMetricStore : IDisposable
         DuckDBAppender? points = null;
         DuckDBAppender? histograms = null;
         DuckDBAppender? exemplars = null;
+        var lazy = this.options.UseLazyAppenders;
 
         try
         {
-            points = this.connection.CreateAppender(MetricPointsTable);
-            histograms = this.connection.CreateAppender(HistogramsTable);
-            if (this.options.IncludeExemplars)
+            if (!lazy || batch.Points.Count > 0)
+            {
+                points = this.connection.CreateAppender(MetricPointsTable);
+            }
+
+            if (!lazy || batch.Histograms.Count > 0)
+            {
+                histograms = this.connection.CreateAppender(HistogramsTable);
+            }
+
+            if (this.options.IncludeExemplars && (!lazy || batch.Exemplars.Count > 0))
             {
                 exemplars = this.connection.CreateAppender(ExemplarsTable);
             }
@@ -514,11 +648,14 @@ internal sealed class DuckDbMetricStore : IDisposable
 
         try
         {
-            var writers = this.EnsureAppendersLocked();
+            var openStart = MetricsDuckProfiler.Timestamp();
+            var writers = this.EnsureAppendersLocked(batch);
+            MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendOpenAppenders, openStart);
+            var rowsStart = MetricsDuckProfiler.Timestamp();
 
             foreach (var record in batch.Points)
             {
-                writers.Points.AppendRow(record, static (row, r) =>
+                writers.Points?.AppendRow(record, static (row, r) =>
                 {
                     row.AppendValue(r.Timestamp);
                     row.AppendValue(r.MetricName);
@@ -549,12 +686,12 @@ internal sealed class DuckDbMetricStore : IDisposable
                     row.AppendValue(r.IsOverflow);
                 });
 
-                this.AccumulateStagedDelta(deltas, MetricTable.MetricPoints, record.Timestamp, ByteEstimate.For(record));
+                this.AccumulateStagedDelta(deltas, MetricTable.MetricPoints, record.Timestamp, record.EstimatedBytes > 0 ? record.EstimatedBytes : ByteEstimate.For(record), this.options.UsePrecomputedRowMetadata ? record.Partition : null);
             }
 
             foreach (var record in batch.Histograms)
             {
-                writers.Histograms.AppendRow(record, static (row, r) =>
+                writers.Histograms?.AppendRow(record, static (row, r) =>
                 {
                     row.AppendValue(r.Timestamp);
                     row.AppendValue(r.MetricName);
@@ -611,7 +748,7 @@ internal sealed class DuckDbMetricStore : IDisposable
                     row.AppendValue(r.IsOverflow);
                 });
 
-                this.AccumulateStagedDelta(deltas, MetricTable.Histograms, record.Timestamp, ByteEstimate.For(record));
+                this.AccumulateStagedDelta(deltas, MetricTable.Histograms, record.Timestamp, record.EstimatedBytes > 0 ? record.EstimatedBytes : ByteEstimate.For(record), this.options.UsePrecomputedRowMetadata ? record.Partition : null);
             }
 
             if (writers.Exemplars is not null)
@@ -645,15 +782,21 @@ internal sealed class DuckDbMetricStore : IDisposable
                         row.AppendValue(r.FilteredValues);
                     });
 
-                    this.AccumulateStagedDelta(deltas, MetricTable.Exemplars, record.Timestamp, ByteEstimate.For(record));
+                    this.AccumulateStagedDelta(deltas, MetricTable.Exemplars, record.Timestamp, record.EstimatedBytes > 0 ? record.EstimatedBytes : ByteEstimate.For(record), this.options.UsePrecomputedRowMetadata ? record.Partition : null);
                 }
             }
+
+            MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendRows, rowsStart);
 
             // Closing the appenders flushes their buffered chunks into this transaction. If any
             // append/close/commit fails, roll back the whole batch so staging tables and counters
             // stay exactly as they were before the batch.
+            var closeStart = MetricsDuckProfiler.Timestamp();
             this.CloseAppendersLocked();
+            MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendCloseAppenders, closeStart);
+            var commitStart = MetricsDuckProfiler.Timestamp();
             DuckDbSql.Execute(this.connection, "COMMIT;");
+            MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendCommit, commitStart);
         }
         catch (Exception primary)
         {
@@ -668,6 +811,118 @@ internal sealed class DuckDbMetricStore : IDisposable
                 // rollback failure and fault the store because transaction state is no longer trusted.
                 this.MarkFaultedLocked(
                     "AppendBatchLocked",
+                    "rollback-failed",
+                    primary,
+                    rollbackError,
+                    retainedPartitions: 0);
+            }
+
+            throw;
+        }
+
+        this.MergeStagedDeltas(deltas, now);
+    }
+
+    private void AppendArrowBatchLocked(MetricBatch batch, DateTimeOffset now)
+    {
+        Dictionary<PartitionKey, StagedPartitionDelta> deltas = [];
+        DuckDbSql.Execute(this.connection, "BEGIN TRANSACTION;");
+        try
+        {
+            DuckDBArrowAppender? pointsAppender = null;
+            DuckDBArrowAppender? histogramsAppender = null;
+            DuckDBArrowAppender? exemplarsAppender = null;
+            try
+            {
+                var openStart = MetricsDuckProfiler.Timestamp();
+                pointsAppender = batch.Points.Count > 0 ? this.connection.CreateArrowAppender(MetricPointsTable) : null;
+                histogramsAppender = batch.Histograms.Count > 0 ? this.connection.CreateArrowAppender(HistogramsTable) : null;
+                exemplarsAppender = batch.Exemplars.Count > 0 && this.options.IncludeExemplars
+                    ? this.connection.CreateArrowAppender(ExemplarsTable)
+                    : null;
+                MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendOpenAppenders, openStart);
+
+                var rowsStart = MetricsDuckProfiler.Timestamp();
+                if (pointsAppender is not null)
+                {
+                    var buildStart = MetricsDuckProfiler.Timestamp();
+                    using var pointsBatch = ArrowMetricBatchBuilder.BuildPoints(batch.Points);
+                    MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendArrowBuildPoints, buildStart);
+                    var nativeStart = MetricsDuckProfiler.Timestamp();
+                    pointsAppender.AppendBatch(pointsBatch);
+                    MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendArrowNativePoints, nativeStart);
+                    foreach (var record in batch.Points)
+                    {
+                        this.AccumulateStagedDelta(deltas, MetricTable.MetricPoints, record.Timestamp, record.EstimatedBytes > 0 ? record.EstimatedBytes : ByteEstimate.For(record), this.options.UsePrecomputedRowMetadata ? record.Partition : null);
+                    }
+                }
+
+                if (histogramsAppender is not null)
+                {
+                    var buildStart = MetricsDuckProfiler.Timestamp();
+                    using var histogramsBatch = ArrowMetricBatchBuilder.BuildHistograms(batch.Histograms);
+                    MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendArrowBuildHistograms, buildStart);
+                    var nativeStart = MetricsDuckProfiler.Timestamp();
+                    histogramsAppender.AppendBatch(histogramsBatch);
+                    MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendArrowNativeHistograms, nativeStart);
+                    foreach (var record in batch.Histograms)
+                    {
+                        this.AccumulateStagedDelta(deltas, MetricTable.Histograms, record.Timestamp, record.EstimatedBytes > 0 ? record.EstimatedBytes : ByteEstimate.For(record), this.options.UsePrecomputedRowMetadata ? record.Partition : null);
+                    }
+                }
+
+                if (exemplarsAppender is not null)
+                {
+                    var buildStart = MetricsDuckProfiler.Timestamp();
+                    using var exemplarsBatch = ArrowMetricBatchBuilder.BuildExemplars(batch.Exemplars);
+                    MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendArrowBuildExemplars, buildStart);
+                    var nativeStart = MetricsDuckProfiler.Timestamp();
+                    exemplarsAppender.AppendBatch(exemplarsBatch);
+                    MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendArrowNativeExemplars, nativeStart);
+                    foreach (var record in batch.Exemplars)
+                    {
+                        this.AccumulateStagedDelta(deltas, MetricTable.Exemplars, record.Timestamp, record.EstimatedBytes > 0 ? record.EstimatedBytes : ByteEstimate.For(record), this.options.UsePrecomputedRowMetadata ? record.Partition : null);
+                    }
+                }
+
+                MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendRows, rowsStart);
+
+                var closeStart = MetricsDuckProfiler.Timestamp();
+                pointsAppender?.Close();
+                histogramsAppender?.Close();
+                exemplarsAppender?.Close();
+                MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendCloseAppenders, closeStart);
+            }
+            catch
+            {
+                // Preserve the primary append/close failure: dispose every appender
+                // best-effort so a throwing Dispose neither masks it nor leaks the rest.
+                Exception? ignored = null;
+                DisposeArrowAppenders(pointsAppender, histogramsAppender, exemplarsAppender, ref ignored);
+                throw;
+            }
+
+            Exception? disposeError = null;
+            DisposeArrowAppenders(pointsAppender, histogramsAppender, exemplarsAppender, ref disposeError);
+            if (disposeError is not null)
+            {
+                ExceptionDispatchInfo.Capture(disposeError).Throw();
+            }
+
+            var commitStart = MetricsDuckProfiler.Timestamp();
+            DuckDbSql.Execute(this.connection, "COMMIT;");
+            MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.AppendCommit, commitStart);
+        }
+        catch (Exception primary)
+        {
+            try
+            {
+                DuckDbSql.Execute(this.connection, "ROLLBACK;");
+            }
+            catch (Exception rollbackError)
+            {
+                this.MarkFaultedLocked(
+                    "AppendArrowBatchLocked",
                     "rollback-failed",
                     primary,
                     rollbackError,
@@ -696,9 +951,10 @@ internal sealed class DuckDbMetricStore : IDisposable
         Dictionary<PartitionKey, StagedPartitionDelta> deltas,
         MetricTable table,
         DateTimeOffset timestamp,
-        long estimatedBytes)
+        long estimatedBytes,
+        PartitionKey? precomputedPartition = null)
     {
-        var partition = PartitionKey.From(table, timestamp, this.options.PartitionByHour);
+        var partition = precomputedPartition ?? PartitionKey.From(table, timestamp, this.options.PartitionByHour);
         if (deltas.TryGetValue(partition, out var delta))
         {
             deltas[partition] = new StagedPartitionDelta(delta.Rows + 1, delta.Bytes + estimatedBytes);
@@ -747,10 +1003,26 @@ internal sealed class DuckDbMetricStore : IDisposable
             return;
         }
 
+        var flushStart = MetricsDuckProfiler.Timestamp();
+        try
+        {
+            this.FlushCoreLocked(deadline, cancellationToken);
+        }
+        finally
+        {
+            MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.FlushTotal, flushStart);
+        }
+    }
+
+    private void FlushCoreLocked(Deadline deadline, CancellationToken cancellationToken)
+    {
         var pending = new List<StagedFile>();
         try
         {
-            if (!Monitor.TryEnter(this.fileGate, deadline.RemainingMilliseconds))
+            var fileGateStart = MetricsDuckProfiler.Timestamp();
+            var fileGateEntered = Monitor.TryEnter(this.fileGate, deadline.RemainingMilliseconds);
+            MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.FlushFileGateWait, fileGateStart);
+            if (!fileGateEntered)
             {
                 throw new OperationCanceledException("Timed out waiting for the file publication gate.");
             }
@@ -764,12 +1036,17 @@ internal sealed class DuckDbMetricStore : IDisposable
                         .ThenBy(p => p.Date)
                         .ThenBy(p => p.Hour))
                     {
-                        pending.Add(this.WritePartitionFileLocked(partition, cancellationToken));
+                        var copyStart = MetricsDuckProfiler.Timestamp();
+                        var stagedFile = this.WritePartitionFileLocked(partition, cancellationToken);
+                        MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.FlushCopyPartition, copyStart);
+                        pending.Add(stagedFile);
                     }
 
                     // Once every partition is written, finish publication and the staging truncate
                     // without cancellation so readers and staging cannot diverge at the deadline edge.
+                    var publishStart = MetricsDuckProfiler.Timestamp();
                     this.PublishAndResetLocked(pending);
+                    MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.FlushPublishTruncate, publishStart);
                 }
                 finally
                 {
@@ -800,22 +1077,27 @@ internal sealed class DuckDbMetricStore : IDisposable
         var tempPath = Path.Combine(partitionDirectory, $".part-{id}.parquet.tmp");
 
         var (start, end) = PartitionBounds(partition);
-        var select = BuildPartitionSelect(partition.Table, start, end);
-        var copySql = $"COPY ({select}) TO {DuckDbSql.PathLiteral(tempPath)} (FORMAT PARQUET, COMPRESSION ZSTD);";
+        var select = BuildPartitionSelect(partition.Table, start, end, this.useArrowMapStaging);
+        var copyOptions = this.options.CopyExperiment?.BuildCopyOptionsSuffix() ?? string.Empty;
+        var copySql = $"COPY ({select}) TO {DuckDbSql.PathLiteral(tempPath)} (FORMAT PARQUET, COMPRESSION ZSTD{copyOptions});";
         try
         {
             DuckDbSql.Execute(this.connection, copySql, cancellationToken);
+
+            var info = new FileInfo(tempPath);
+            if (!info.Exists || info.Length == 0)
+            {
+                throw new IOException($"DuckDB did not produce a non-empty Parquet file for partition '{partitionDirectory}'.");
+            }
+
+            // Flush before the temp can be renamed to its final name during publication,
+            // so a power loss cannot persist the rename with torn file contents.
+            DuckDbSql.FlushFileToDisk(tempPath);
         }
         catch
         {
             _ = TryDeleteFile(tempPath);
             throw;
-        }
-
-        var info = new FileInfo(tempPath);
-        if (!info.Exists || info.Length == 0)
-        {
-            throw new IOException($"DuckDB did not produce a non-empty Parquet file for partition '{partitionDirectory}'.");
         }
 
         return new StagedFile(partition, tempPath, finalPath);
@@ -1087,9 +1369,12 @@ internal sealed class DuckDbMetricStore : IDisposable
         return (start, start.AddDays(1));
     }
 
-    private static string BuildPartitionSelect(MetricTable table, DateTimeOffset start, DateTimeOffset end)
+    private static string BuildPartitionSelect(MetricTable table, DateTimeOffset start, DateTimeOffset end, bool mapStaging)
     {
         var where = $"WHERE ts_utc >= {DuckDbSql.TimestampLiteral(start)} AND ts_utc < {DuckDbSql.TimestampLiteral(end)}";
+        var attributes = mapStaging ? "attributes" : "map(attribute_keys, attribute_values) AS attributes";
+        var resourceAttributes = mapStaging ? "resource_attrs" : "map(resource_keys, resource_values) AS resource_attrs";
+        var filteredAttributes = mapStaging ? "filtered_attributes" : "map(filtered_keys, filtered_values) AS filtered_attributes";
         return table switch
         {
             MetricTable.MetricPoints => $"""
@@ -1099,8 +1384,8 @@ internal sealed class DuckDbMetricStore : IDisposable
                        instrument_kind,
                        temporality,
                        value_double,
-                       map(attribute_keys, attribute_values) AS attributes,
-                       map(resource_keys, resource_values) AS resource_attrs,
+                       {attributes},
+                       {resourceAttributes},
                        is_overflow
                 FROM {MetricPointsTable}
                 {where}
@@ -1122,8 +1407,8 @@ internal sealed class DuckDbMetricStore : IDisposable
                        pos_counts,
                        neg_offset,
                        neg_counts,
-                       map(attribute_keys, attribute_values) AS attributes,
-                       map(resource_keys, resource_values) AS resource_attrs,
+                       {attributes},
+                       {resourceAttributes},
                        is_overflow
                 FROM {HistogramsTable}
                 {where}
@@ -1134,7 +1419,7 @@ internal sealed class DuckDbMetricStore : IDisposable
                        value_double,
                        trace_id,
                        span_id,
-                       map(filtered_keys, filtered_values) AS filtered_attributes
+                       {filteredAttributes}
                 FROM {ExemplarsTable}
                 {where}
                 """,
@@ -1165,8 +1450,16 @@ internal sealed class DuckDbMetricStore : IDisposable
         }
 
         Exception? firstError = null;
-        CloseOne(current.Points, ref firstError);
-        CloseOne(current.Histograms, ref firstError);
+        if (current.Points is not null)
+        {
+            CloseOne(current.Points, ref firstError);
+        }
+
+        if (current.Histograms is not null)
+        {
+            CloseOne(current.Histograms, ref firstError);
+        }
+
         if (current.Exemplars is not null)
         {
             CloseOne(current.Exemplars, ref firstError);
@@ -1221,6 +1514,34 @@ internal sealed class DuckDbMetricStore : IDisposable
             // Best-effort cleanup while another failure is already being reported.
         }
     }
+
+    private static void DisposeArrowAppenders(
+        DuckDBArrowAppender? points,
+        DuckDBArrowAppender? histograms,
+        DuckDBArrowAppender? exemplars,
+        ref Exception? firstError)
+    {
+        DisposeArrowAppender(points, ref firstError);
+        DisposeArrowAppender(histograms, ref firstError);
+        DisposeArrowAppender(exemplars, ref firstError);
+    }
+
+    private static void DisposeArrowAppender(DuckDBArrowAppender? appender, ref Exception? firstError)
+    {
+        if (appender is null)
+        {
+            return;
+        }
+
+        try
+        {
+            appender.Dispose();
+        }
+        catch (Exception ex)
+        {
+            firstError ??= ex;
+        }
+    }
 #pragma warning restore IDISP007
 
     private static bool TryDeleteFile(string path)
@@ -1241,7 +1562,7 @@ internal sealed class DuckDbMetricStore : IDisposable
         }
     }
 
-    private sealed record Appenders(DuckDBAppender Points, DuckDBAppender Histograms, DuckDBAppender? Exemplars);
+    private sealed record Appenders(DuckDBAppender? Points, DuckDBAppender? Histograms, DuckDBAppender? Exemplars);
 
     private readonly record struct StagedPartitionTally(long Rows, long Bytes, DateTimeOffset FirstStagedAt);
 

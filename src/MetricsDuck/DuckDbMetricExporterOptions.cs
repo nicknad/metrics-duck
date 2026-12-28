@@ -1,3 +1,4 @@
+using MetricsDuck.Internal;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry.Metrics;
 
@@ -125,6 +126,16 @@ public sealed class DuckDbMetricExporterOptions
     /// </summary>
     public ILoggerFactory? LoggerFactory { get; set; }
 
+    internal DuckDbCopyExperimentOptions? CopyExperiment { get; set; }
+
+    internal bool UseArrowMapStaging { get; set; }
+
+    internal bool UseOffThreadFlushExperiment { get; set; }
+
+    internal bool UsePrecomputedRowMetadata { get; set; }
+
+    internal bool UseLazyAppenders { get; set; }
+
     internal DuckDbMetricExporterOptions Snapshot() => new()
     {
         DataDirectory = this.DataDirectory,
@@ -145,6 +156,11 @@ public sealed class DuckDbMetricExporterOptions
         RetentionPeriod = this.RetentionPeriod,
         EnableBackgroundMaintenance = this.EnableBackgroundMaintenance,
         LoggerFactory = this.LoggerFactory,
+        CopyExperiment = this.CopyExperiment,
+        UseArrowMapStaging = this.UseArrowMapStaging,
+        UseOffThreadFlushExperiment = this.UseOffThreadFlushExperiment,
+        UsePrecomputedRowMetadata = this.UsePrecomputedRowMetadata,
+        UseLazyAppenders = this.UseLazyAppenders,
     };
 
 #pragma warning disable MA0015 // Validate has no parameters; property names are reported as paramName so option errors identify the failing option.
@@ -153,6 +169,13 @@ public sealed class DuckDbMetricExporterOptions
         if (string.IsNullOrWhiteSpace(this.DataDirectory))
         {
             throw new ArgumentException("DataDirectory must be set.", nameof(this.DataDirectory));
+        }
+
+        if (this.DataDirectory.IndexOfAny(['*', '?', '[', ']', '{', '}']) >= 0)
+        {
+            throw new ArgumentException(
+                "DataDirectory must not contain glob characters (*, ?, [, ], {, }) because dataset paths are passed to DuckDB read_parquet globs during compaction.",
+                nameof(this.DataDirectory));
         }
 
         if (this.ExportIntervalMilliseconds <= 0)
@@ -205,6 +228,11 @@ public sealed class DuckDbMetricExporterOptions
             throw new ArgumentOutOfRangeException(nameof(this.CompactionInterval), this.CompactionInterval, "CompactionInterval must be positive.");
         }
 
+        if (this.CompactionInterval > TimeSpan.FromMilliseconds(uint.MaxValue))
+        {
+            throw new ArgumentOutOfRangeException(nameof(this.CompactionInterval), this.CompactionInterval, "CompactionInterval must not exceed the maximum PeriodicTimer period (~49.7 days).");
+        }
+
         if (this.CompactionMinAge < TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(this.CompactionMinAge), this.CompactionMinAge, "CompactionMinAge cannot be negative.");
@@ -219,6 +247,8 @@ public sealed class DuckDbMetricExporterOptions
         {
             throw new ArgumentOutOfRangeException(nameof(this.RetentionPeriod), this.RetentionPeriod, "RetentionPeriod must be positive.");
         }
+
+        this.CopyExperiment?.Validate();
     }
 #pragma warning restore MA0015
 }

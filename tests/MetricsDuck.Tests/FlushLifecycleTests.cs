@@ -9,6 +9,30 @@ namespace MetricsDuck.Tests;
 public sealed class FlushLifecycleTests
 {
     [Fact]
+    public void InvalidTimeout_ThrowsPerBaseExporterContract()
+    {
+        // OpenTelemetry's BaseExporter validates the timeout before OnForceFlush /
+        // OnShutdown ever run, so values below Timeout.Infinite never reach the
+        // exporter's Deadline handling; ArgumentOutOfRangeException is the contract.
+        using var temp = new TempDirectory();
+        var options = new DuckDbMetricExporterOptions
+        {
+            DataDirectory = temp.Path,
+            EnableBackgroundMaintenance = false,
+        };
+
+        using (var exporter = new DuckDbMetricExporter(options))
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => exporter.ForceFlush(-2));
+        }
+
+        using (var exporter = new DuckDbMetricExporter(options))
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => exporter.Shutdown(-2));
+        }
+    }
+
+    [Fact]
     public async Task VolumeThreshold_FlushesWithoutForceFlush_HourPartitionIsReadableFromAnotherConnection()
     {
         using var temp = new TempDirectory();

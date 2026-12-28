@@ -39,6 +39,12 @@ internal static class DuckDbSql
         cancellationToken.ThrowIfCancellationRequested();
     }
 
+    public static void FlushFileToDisk(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+        stream.Flush(true);
+    }
+
     public static long ExecuteScalarInt64(DuckDBConnection connection, string sql, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -63,6 +69,39 @@ internal static class DuckDbSql
 
         cancellationToken.ThrowIfCancellationRequested();
         return result is null or DBNull ? 0 : Convert.ToInt64(result, CultureInfo.InvariantCulture);
+    }
+
+    public static List<string> DescribeColumns(DuckDBConnection connection, string sql, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        using var registration = RegisterCancellation(command, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var columns = new List<string>();
+        try
+        {
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                columns.Add(string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"{reader.GetString(0)}:{reader.GetString(1)}"));
+            }
+        }
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The DuckDB operation was canceled.", ex, cancellationToken);
+        }
+        catch (DuckDBException ex) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The DuckDB operation was canceled.", ex, cancellationToken);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return columns;
     }
 
     private static CancellationTokenRegistration RegisterCancellation(DuckDBCommand command, CancellationToken cancellationToken)

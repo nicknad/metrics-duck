@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Globalization;
 using MetricsDuck;
 using MetricsDuck.Internal;
+using Microsoft.Extensions.Logging;
 using OpenTelemetry.Metrics;
 
 namespace MetricsDuck.Tests;
@@ -362,6 +364,375 @@ public sealed class MaintenanceTests
 
         await using var reader = TestDb.OpenInMemory();
         Assert.Equal(2L, TestDb.ScalarLong(reader, $"SELECT COUNT(*) FROM {TestDb.ParquetScan(temp.Path, TestDb.PointsDirectory)}"));
+    }
+
+    [Fact]
+    public void RunOnce_HugeRetentionPeriod_KeepsEverythingWithoutThrowing()
+    {
+        using var temp = new TempDirectory();
+        var now = new DateTimeOffset(2026, 12, 17, 12, 0, 0, TimeSpan.Zero);
+        var options = new DuckDbMetricExporterOptions
+        {
+            DataDirectory = temp.Path,
+            RetentionPeriod = TimeSpan.MaxValue,
+            EnableBackgroundMaintenance = false,
+        };
+
+        var oldPoints = CreatePartitionDir(temp.Path, TestDb.PointsDirectory, new DateOnly(2020, 1, 1));
+        File.WriteAllText(Path.Combine(oldPoints, "part-a.parquet"), "dummy");
+
+        using var service = new ParquetMaintenanceService(options, new object());
+        var report = service.RunOnce(now);
+
+        Assert.Equal(0, report.RemovedPartitions);
+        Assert.True(Directory.Exists(oldPoints));
+    }
+
+    [Fact]
+    public async Task Recovery_InvalidPublishedCompact_RestoresRetiredSources()
+    {
+        using var temp = new TempDirectory();
+        var meterName = TestProvider.NewMeterName("recovery-invalid-compact");
+        await WriteDeltaFragmentsAsync(temp.Path, meterName, 2);
+
+        var partitionDirectory = Path.GetDirectoryName(EnumerateTableFiles(temp.Path, TestDb.PointsDirectory).First())!;
+        var originalFiles = EnumerateTableFiles(temp.Path, TestDb.PointsDirectory).Select(Path.GetFileName).ToArray();
+        Assert.Equal(2, originalFiles.Length);
+
+        // Simulate a crash after retiring sources, where the published compact file is
+        // torn (empty): recovery must discard it and restore the retired sources
+        // instead of trusting its mere existence and deleting them.
+        var tornId = "torn-id";
+        var tornTrash = Path.Combine(partitionDirectory, ".trash", tornId);
+        Directory.CreateDirectory(tornTrash);
+        foreach (var name in originalFiles)
+        {
+            File.Move(Path.Combine(partitionDirectory, name!), Path.Combine(tornTrash, name + ".retired"));
+        }
+
+        var tornCompacted = Path.Combine(partitionDirectory, $"compact-{tornId}.parquet");
+        File.WriteAllText(tornCompacted, string.Empty);
+
+        var options = CompactionOptions(temp.Path);
+        using var service = new ParquetMaintenanceService(options, new object());
+        var report = service.RunOnce(DateTimeOffset.UtcNow);
+
+        Assert.Equal(2, report.RestoredFragments);
+        Assert.Equal(2, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+        Assert.False(File.Exists(tornCompacted));
+        Assert.False(Directory.Exists(tornTrash));
+    }
+
+    [Fact]
+    public async Task CompactionPublishFailure_ThrowingLogger_DoesNotEscapeOrLeakTemp()
+    {
+        using var temp = new TempDirectory();
+        var meterName = TestProvider.NewMeterName("throwing-logger");
+        await WriteDeltaFragmentsAsync(temp.Path, meterName, 2);
+
+        var oldTimestamp = DateTime.UtcNow.AddMinutes(-30);
+        foreach (var file in EnumerateTableFiles(temp.Path, TestDb.PointsDirectory))
+        {
+            File.SetLastWriteTimeUtc(file, oldTimestamp);
+        }
+
+        // Block trash creation so publication fails after the verified temp is written.
+        var partitionDirectory = Path.GetDirectoryName(EnumerateTableFiles(temp.Path, TestDb.PointsDirectory).First())!;
+        File.WriteAllText(Path.Combine(partitionDirectory, ".trash"), "blocked");
+
+        var options = CompactionOptions(temp.Path);
+        using var service = new ParquetMaintenanceService(options, new object(), ThrowingLogger.Instance);
+
+        var report = service.RunOnce(DateTimeOffset.UtcNow);
+
+        Assert.Equal(0, report.CompactedGroups);
+        Assert.NotNull(report.Failure);
+        Assert.Equal(2, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+        Assert.Empty(Directory.EnumerateFiles(partitionDirectory, "*.tmp", SearchOption.TopDirectoryOnly));
+    }
+
+    [Fact]
+    public async Task Recovery_PoisonedTrashEntries_DoNotBlockOtherRestores()
+    {
+        using var temp = new TempDirectory();
+        var meterName = TestProvider.NewMeterName("recovery-poison");
+        await WriteDeltaFragmentsAsync(temp.Path, meterName, 2);
+
+        var partitionDirectory = Path.GetDirectoryName(EnumerateTableFiles(temp.Path, TestDb.PointsDirectory).First())!;
+        var originalFiles = EnumerateTableFiles(temp.Path, TestDb.PointsDirectory).Select(Path.GetFileName).ToArray();
+        Assert.Equal(2, originalFiles.Length);
+
+        var groupDirectory = Path.Combine(partitionDirectory, ".trash", "poison-id");
+        Directory.CreateDirectory(groupDirectory);
+
+        // Poison entries whose stripped names are "." and ".." interleave the real files.
+        File.WriteAllText(Path.Combine(groupDirectory, "..retired"), "poison");
+        File.Move(Path.Combine(partitionDirectory, originalFiles[0]!), Path.Combine(groupDirectory, originalFiles[0] + ".retired"));
+        File.WriteAllText(Path.Combine(groupDirectory, "...retired"), "poison");
+        File.Move(Path.Combine(partitionDirectory, originalFiles[1]!), Path.Combine(groupDirectory, originalFiles[1] + ".retired"));
+
+        var options = CompactionOptions(temp.Path);
+        using var service = new ParquetMaintenanceService(options, new object());
+        var report = service.RunOnce(DateTimeOffset.UtcNow);
+
+        Assert.Equal(2, report.RestoredFragments);
+        Assert.Equal(2, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+        Assert.False(Directory.Exists(groupDirectory));
+        Assert.NotNull(report.Failure);
+    }
+
+    [Fact]
+    public async Task Recovery_LockedRetiredFiles_DeleteFailureIsReported()
+    {
+        using var temp = new TempDirectory();
+        var meterName = TestProvider.NewMeterName("recovery-locked");
+        await WriteDeltaFragmentsAsync(temp.Path, meterName, 2);
+
+        var partitionDirectory = Path.GetDirectoryName(EnumerateTableFiles(temp.Path, TestDb.PointsDirectory).First())!;
+
+        // A valid published compact file plus a retired source that cannot be deleted
+        // because this test holds it open exclusively.
+        var groupDirectory = Path.Combine(partitionDirectory, ".trash", "locked-id");
+        Directory.CreateDirectory(groupDirectory);
+        var sourceToRetire = EnumerateTableFiles(temp.Path, TestDb.PointsDirectory).First();
+        var retiredPath = Path.Combine(groupDirectory, Path.GetFileName(sourceToRetire) + ".retired");
+        File.Move(sourceToRetire, retiredPath);
+        var otherSource = EnumerateTableFiles(temp.Path, TestDb.PointsDirectory).First();
+        var publishedCompacted = Path.Combine(partitionDirectory, "compact-locked-id.parquet");
+        File.Copy(otherSource, publishedCompacted);
+
+        var options = CompactionOptions(temp.Path);
+        using var service = new ParquetMaintenanceService(options, new object());
+
+        using (new FileStream(retiredPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var report = service.RunOnce(DateTimeOffset.UtcNow);
+
+            Assert.NotNull(report.Failure);
+            Assert.Equal("Recovery", report.Failure.Operation);
+            Assert.True(Directory.Exists(groupDirectory));
+        }
+    }
+
+    [Fact]
+    public void Compaction_SchemaDriftBetweenSources_IsRejected()
+    {
+        using var temp = new TempDirectory();
+        var today = DateOnly.FromDateTime(DateTimeOffset.UtcNow.UtcDateTime);
+        var partitionDirectory = CreatePartitionDir(temp.Path, TestDb.PointsDirectory, today);
+
+        using (var connection = TestDb.OpenInMemory())
+        {
+            TestDb.Execute(connection, "SET TimeZone = 'UTC';");
+            TestDb.Execute(
+                connection,
+                $"COPY (SELECT i::DOUBLE AS value_double FROM range(2) t(i)) TO {DuckDbSql.PathLiteral(Path.Combine(partitionDirectory, "part-a.parquet"))} (FORMAT PARQUET, COMPRESSION ZSTD);");
+            TestDb.Execute(
+                connection,
+                $"COPY (SELECT i::DOUBLE AS value_double, 'x' AS extra FROM range(2) t(i)) TO {DuckDbSql.PathLiteral(Path.Combine(partitionDirectory, "part-b.parquet"))} (FORMAT PARQUET, COMPRESSION ZSTD);");
+        }
+
+        var oldTimestamp = DateTime.UtcNow.AddMinutes(-30);
+        foreach (var file in EnumerateTableFiles(temp.Path, TestDb.PointsDirectory))
+        {
+            File.SetLastWriteTimeUtc(file, oldTimestamp);
+        }
+
+        var options = CompactionOptions(temp.Path);
+        using var service = new ParquetMaintenanceService(options, new object());
+        var report = service.RunOnce(DateTimeOffset.UtcNow);
+
+        Assert.Equal(0, report.CompactedGroups);
+        Assert.Equal(2, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+        Assert.NotNull(report.Failure);
+    }
+
+    [Fact]
+    public async Task Compaction_JunctionCycleInsideDataset_DoesNotHang()
+    {
+        using var temp = new TempDirectory();
+        var meterName = TestProvider.NewMeterName("junction-cycle");
+        await WriteDeltaFragmentsAsync(temp.Path, meterName, 2);
+
+        var oldTimestamp = DateTime.UtcNow.AddMinutes(-30);
+        foreach (var file in EnumerateTableFiles(temp.Path, TestDb.PointsDirectory))
+        {
+            File.SetLastWriteTimeUtc(file, oldTimestamp);
+        }
+
+        var tableDirectory = Path.Combine(temp.Path, TestDb.PointsDirectory);
+        var linkPath = Path.Combine(tableDirectory, "cycle-link");
+        var startInfo = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkPath}\" \"{tableDirectory}\"")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        using (var process = Process.Start(startInfo)!)
+        {
+            process.WaitForExit();
+            Assert.Equal(0, process.ExitCode);
+        }
+
+        try
+        {
+            var options = CompactionOptions(temp.Path);
+            using var service = new ParquetMaintenanceService(options, new object());
+
+            var report = await Task.Run(() => service.RunOnce(DateTimeOffset.UtcNow))
+                .WaitAsync(TimeSpan.FromSeconds(15));
+
+            Assert.Equal(1, report.CompactedGroups);
+        }
+        finally
+        {
+            // Remove the link itself (non-recursive) before TempDirectory cleanup.
+            Directory.Delete(linkPath);
+        }
+    }
+
+    [Fact]
+    public void Recovery_InvalidCompactDeleteFailure_PreservesTrashForRetry()
+    {
+        using var temp = new TempDirectory();
+        var today = DateOnly.FromDateTime(DateTimeOffset.UtcNow.UtcDateTime);
+        var partitionDirectory = CreatePartitionDir(temp.Path, TestDb.PointsDirectory, today);
+        var groupDirectory = Path.Combine(partitionDirectory, ".trash", "locked-compact-id");
+        Directory.CreateDirectory(groupDirectory);
+        File.WriteAllText(Path.Combine(groupDirectory, "part-a.parquet.retired"), "a");
+        File.WriteAllText(Path.Combine(groupDirectory, "part-b.parquet.retired"), "b");
+
+        var publishedCompact = Path.Combine(partitionDirectory, "compact-locked-compact-id.parquet");
+        File.WriteAllText(publishedCompact, string.Empty);
+
+        var options = CompactionOptions(temp.Path);
+        using var service = new ParquetMaintenanceService(options, new object());
+
+        // The torn compact file cannot be deleted while this stream holds it exclusively.
+        using (new FileStream(publishedCompact, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var report = service.RunOnce(DateTimeOffset.UtcNow);
+
+            Assert.Equal(0, report.RestoredFragments);
+            Assert.True(Directory.Exists(groupDirectory));
+            Assert.True(File.Exists(publishedCompact));
+            Assert.NotNull(report.Failure);
+            Assert.Equal("Recovery", report.Failure.Operation);
+        }
+    }
+
+    [Fact]
+    public void Recovery_RestoreMoveFailure_PreservesGroupForRetry()
+    {
+        using var temp = new TempDirectory();
+        var today = DateOnly.FromDateTime(DateTimeOffset.UtcNow.UtcDateTime);
+        var partitionDirectory = CreatePartitionDir(temp.Path, TestDb.PointsDirectory, today);
+        var groupDirectory = Path.Combine(partitionDirectory, ".trash", "move-fail-id");
+        Directory.CreateDirectory(groupDirectory);
+        File.WriteAllText(Path.Combine(groupDirectory, "part-a.parquet.retired"), "a");
+        File.WriteAllText(Path.Combine(groupDirectory, "part-b.parquet.retired"), "b");
+
+        // Destination-side failure: a directory occupies part-a's restored name, so its
+        // File.Move throws while part-b restores cleanly.
+        Directory.CreateDirectory(Path.Combine(partitionDirectory, "part-a.parquet"));
+
+        var options = CompactionOptions(temp.Path);
+        using var service = new ParquetMaintenanceService(options, new object());
+        var report = service.RunOnce(DateTimeOffset.UtcNow);
+
+        Assert.Equal(1, report.RestoredFragments);
+        Assert.True(File.Exists(Path.Combine(groupDirectory, "part-a.parquet.retired")));
+        Assert.True(Directory.Exists(groupDirectory));
+        Assert.NotNull(report.Failure);
+    }
+
+    [Fact]
+    public void Compaction_GlobCharFragmentName_IsSkipped()
+    {
+        using var temp = new TempDirectory();
+        var today = DateOnly.FromDateTime(DateTimeOffset.UtcNow.UtcDateTime);
+        var partitionDirectory = CreatePartitionDir(temp.Path, TestDb.PointsDirectory, today);
+
+        using (var connection = TestDb.OpenInMemory())
+        {
+            TestDb.Execute(connection, "SET TimeZone = 'UTC';");
+            foreach (var name in new[] { "part-legit.parquet", "part-[0-9].parquet", "part-1.parquet", "part-2.parquet" })
+            {
+                TestDb.Execute(
+                    connection,
+                    $"COPY (SELECT i::DOUBLE AS value_double FROM range(2) t(i)) TO {DuckDbSql.PathLiteral(Path.Combine(partitionDirectory, name))} (FORMAT PARQUET, COMPRESSION ZSTD);");
+            }
+        }
+
+        var oldTimestamp = DateTime.UtcNow.AddMinutes(-30);
+        File.SetLastWriteTimeUtc(Path.Combine(partitionDirectory, "part-legit.parquet"), oldTimestamp);
+        File.SetLastWriteTimeUtc(Path.Combine(partitionDirectory, "part-[0-9].parquet"), oldTimestamp);
+
+        var options = CompactionOptions(temp.Path);
+        using var service = new ParquetMaintenanceService(options, new object());
+        var report = service.RunOnce(DateTimeOffset.UtcNow);
+
+        Assert.Equal(0, report.CompactedGroups);
+        Assert.Equal(4, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+        Assert.NotNull(report.Failure);
+    }
+
+    [Fact]
+    public void Compaction_SymlinkedFragment_IsSkipped()
+    {
+        using var temp = new TempDirectory();
+        var today = DateOnly.FromDateTime(DateTimeOffset.UtcNow.UtcDateTime);
+        var partitionDirectory = CreatePartitionDir(temp.Path, TestDb.PointsDirectory, today);
+        var targetPath = Path.Combine(temp.Path, "external-target.parquet");
+        var linkPath = Path.Combine(partitionDirectory, "part-link.parquet");
+
+        using (var connection = TestDb.OpenInMemory())
+        {
+            TestDb.Execute(connection, "SET TimeZone = 'UTC';");
+            TestDb.Execute(
+                connection,
+                $"COPY (SELECT i::DOUBLE AS value_double FROM range(2) t(i)) TO {DuckDbSql.PathLiteral(targetPath)} (FORMAT PARQUET, COMPRESSION ZSTD);");
+            TestDb.Execute(
+                connection,
+                $"COPY (SELECT i::DOUBLE AS value_double FROM range(2) t(i)) TO {DuckDbSql.PathLiteral(Path.Combine(partitionDirectory, "part-legit.parquet"))} (FORMAT PARQUET, COMPRESSION ZSTD);");
+        }
+
+        try
+        {
+            File.CreateSymbolicLink(linkPath, targetPath);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            // Symlink creation needs SeCreateSymbolicLinkPrivilege / Developer Mode on
+            // some Windows hosts; the filter is exercised wherever links can be made.
+            return;
+        }
+
+        var oldTimestamp = DateTime.UtcNow.AddMinutes(-30);
+        File.SetLastWriteTimeUtc(targetPath, oldTimestamp);
+        File.SetLastWriteTimeUtc(Path.Combine(partitionDirectory, "part-legit.parquet"), oldTimestamp);
+
+        var options = CompactionOptions(temp.Path);
+        using var service = new ParquetMaintenanceService(options, new object());
+        var report = service.RunOnce(DateTimeOffset.UtcNow);
+
+        Assert.Equal(0, report.CompactedGroups);
+        Assert.Equal(2, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+        Assert.NotNull(report.Failure);
+    }
+
+    private sealed class ThrowingLogger : ILogger
+    {
+        public static readonly ThrowingLogger Instance = new();
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            throw new InvalidOperationException("Logger failure injected by test.");
+        }
     }
 
     private static DuckDbMetricExporterOptions CompactionOptions(string dataDirectory) => new()

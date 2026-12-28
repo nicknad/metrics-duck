@@ -325,9 +325,9 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
     private async Task LoopAsync(CancellationToken cancellationToken)
     {
-        using var timer = new PeriodicTimer(this.options.CompactionInterval);
         try
         {
+            using var timer = new PeriodicTimer(this.options.CompactionInterval);
             while (await timer.WaitForNextTickAsync(cancellationToken).AsTask().ConfigureAwait(false))
             {
                 this.SafeRun(() => this.RunOnce(DateTimeOffset.UtcNow, cancellationToken));
@@ -370,13 +370,24 @@ internal sealed class ParquetMaintenanceService : IDisposable
             context,
             FailureInfo.TypeName(exception),
             exception.Message);
-        this.logger.LogError(
-            exception,
-            "MetricsDuck maintenance failed: operation={Operation} context={Context} exceptionType={ExceptionType} message={ExceptionMessage}",
-            operation,
-            context,
-            FailureInfo.TypeName(exception),
-            exception.Message);
+
+        // Diagnostics must never break maintenance control flow (for example the
+        // restore/temp cleanup that follows a compaction failure in callers), so a
+        // throwing logger is swallowed here.
+        try
+        {
+            this.logger.LogError(
+                exception,
+                "MetricsDuck maintenance failed: operation={Operation} context={Context} exceptionType={ExceptionType} message={ExceptionMessage}",
+                operation,
+                context,
+                FailureInfo.TypeName(exception),
+                exception.Message);
+        }
+        catch (Exception)
+        {
+            // Best-effort logging only; the failure is already recorded above.
+        }
     }
 
     private bool TryEnterFileGate(CancellationToken cancellationToken)
@@ -394,7 +405,13 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
     private void EnforceRetentionLocked(DateTimeOffset now, MaintenanceReport report, CancellationToken cancellationToken)
     {
-        var cutoffDate = DateOnly.FromDateTime(now.UtcDateTime.Subtract(this.options.RetentionPeriod));
+        // Clamp instead of overflowing for very large retention periods (keep-forever):
+        // a cutoff at DateTime.MinValue keeps every partition.
+        var nowUtc = now.UtcDateTime;
+        var cutoffDateTime = this.options.RetentionPeriod > nowUtc - DateTime.MinValue
+            ? DateTime.MinValue
+            : nowUtc.Subtract(this.options.RetentionPeriod);
+        var cutoffDate = DateOnly.FromDateTime(cutoffDateTime);
 
         foreach (var table in MetricTableNames.All())
         {
@@ -477,11 +494,18 @@ internal sealed class ParquetMaintenanceService : IDisposable
             }
 
             // Clean unpublished compaction/flush temp files left behind by a crash.
+            // Recursive enumeration skips reparse points so a junction cycle inside
+            // the dataset cannot loop recovery forever.
             try
             {
-                foreach (var tempFile in Directory.EnumerateFiles(tableDirectory, "*.parquet.tmp", SearchOption.AllDirectories).ToArray())
+                var deleteFailureRecorded = false;
+                foreach (var tempFile in Directory.EnumerateFiles(tableDirectory, "*.parquet.tmp", RecursiveSkipReparsePoints()).ToArray())
                 {
-                    TryDeleteFile(tempFile);
+                    if (!TryDeleteFile(tempFile) && !deleteFailureRecorded)
+                    {
+                        deleteFailureRecorded = true;
+                        this.RecordCleanupFailure(report, "Recovery", "delete-temp-failed", tempFile);
+                    }
                 }
             }
             catch (IOException ex)
@@ -496,7 +520,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
             string[] trashRoots;
             try
             {
-                trashRoots = Directory.EnumerateDirectories(tableDirectory, TrashDirectoryName, SearchOption.AllDirectories).ToArray();
+                trashRoots = Directory.EnumerateDirectories(tableDirectory, TrashDirectoryName, RecursiveSkipReparsePoints()).ToArray();
             }
             catch (IOException ex)
             {
@@ -514,6 +538,22 @@ internal sealed class ParquetMaintenanceService : IDisposable
                 this.RecoverTrashRoot(trashRoot, report);
             }
         }
+    }
+
+    private static EnumerationOptions RecursiveSkipReparsePoints() => new()
+    {
+        RecurseSubdirectories = true,
+
+        // Hidden is intentionally not skipped: on Unix dot-prefixed names (.trash,
+        // .part-*.parquet.tmp) count as Hidden, which would make orphan recovery
+        // skip exactly the entries it exists to find. The enumeration patterns
+        // already target only exporter-owned names.
+        AttributesToSkip = FileAttributes.System | FileAttributes.ReparsePoint,
+    };
+
+    private void RecordCleanupFailure(MaintenanceReport report, string operation, string context, string path)
+    {
+        this.RecordFailure(report, operation, context, new IOException($"Failed to delete '{path}'."));
     }
 
     private void RecoverTrashRoot(string trashRoot, MaintenanceReport report)
@@ -542,44 +582,135 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
         foreach (var groupDirectory in groupDirectories)
         {
-            var id = Path.GetFileName(groupDirectory);
-            var publishedPath = Path.Combine(partitionDirectory, $"compact-{id}.parquet");
-
-            if (File.Exists(publishedPath))
+            // Never follow a junction/symlink group directory: its *.retired files
+            // would be moved/deleted in the target tree rather than in the dataset.
+            try
             {
-                // The compacted file was published before the crash; the retired sources are garbage.
-                TryDeleteDirectory(groupDirectory);
+                var groupInfo = new DirectoryInfo(groupDirectory);
+                if ((groupInfo.Attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint)
+                {
+                    this.RecordFailure(
+                        report,
+                        "Recovery",
+                        "skip-reparse-trash-group",
+                        new InvalidDataException($"Skipping reparse-point trash group '{groupDirectory}'."));
+                    continue;
+                }
+            }
+            catch (IOException ex)
+            {
+                this.RecordFailure(report, "Recovery", "enumerate-trash-group-failed", ex);
+                continue;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                this.RecordFailure(report, "Recovery", "enumerate-trash-group-failed", ex);
                 continue;
             }
 
+            var id = Path.GetFileName(groupDirectory);
+            var publishedPath = Path.Combine(partitionDirectory, $"compact-{id}.parquet");
+
+            if (File.Exists(publishedPath) && IsValidPublishedFile(publishedPath))
+            {
+                // The compacted file was published before the crash; the retired sources are garbage.
+                if (!TryDeleteDirectory(groupDirectory))
+                {
+                    this.RecordCleanupFailure(report, "Recovery", "delete-trash-group-failed", groupDirectory);
+                }
+
+                continue;
+            }
+
+            if (File.Exists(publishedPath))
+            {
+                // The published file is empty or unreadable (for example a torn rename
+                // after power loss): discard it so the retired sources can be restored
+                // instead of trusting its mere existence. If it cannot be deleted yet
+                // (for example a reader holds it open), leave the whole group in place
+                // for the next pass instead of restoring sources beside the torn file.
+                if (!TryDeleteFile(publishedPath))
+                {
+                    this.RecordCleanupFailure(report, "Recovery", "delete-invalid-compact-failed", publishedPath);
+                    continue;
+                }
+            }
+
             // The compacted file was never published; restore every retired source fragment.
+            string[] retiredFiles;
             try
             {
-                foreach (var retiredFile in Directory.EnumerateFiles(groupDirectory, "*" + RetiredSuffix, SearchOption.TopDirectoryOnly).ToArray())
-                {
-                    var retiredName = Path.GetFileName(retiredFile);
-                    var originalName = retiredName[..^RetiredSuffix.Length];
-                    var originalPath = Path.Combine(partitionDirectory, originalName);
+                retiredFiles = Directory.EnumerateFiles(groupDirectory, "*" + RetiredSuffix, SearchOption.TopDirectoryOnly).ToArray();
+            }
+            catch (IOException ex)
+            {
+                this.RecordFailure(report, "Recovery", "restore-fragments-failed", ex);
+                continue;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                this.RecordFailure(report, "Recovery", "restore-fragments-failed", ex);
+                continue;
+            }
 
+            var deleteFailureRecorded = false;
+            var restoreIncomplete = false;
+            foreach (var retiredFile in retiredFiles)
+            {
+                var retiredName = Path.GetFileName(retiredFile);
+                var originalName = retiredName[..^RetiredSuffix.Length];
+
+                // A poisoned entry (for example one stripping to "." or "..") must be
+                // skipped, not abort restoration of the remaining files in the group.
+                if (!IsSafeRestoredFileName(originalName))
+                {
+                    this.RecordFailure(
+                        report,
+                        "Recovery",
+                        "restore-fragments-failed",
+                        new InvalidDataException($"Retired file '{retiredFile}' does not map to a safe fragment name."));
+                    continue;
+                }
+
+                var originalPath = Path.Combine(partitionDirectory, originalName);
+                try
+                {
                     if (File.Exists(originalPath))
                     {
-                        TryDeleteFile(retiredFile);
+                        if (!TryDeleteFile(retiredFile))
+                        {
+                            restoreIncomplete = true;
+                            if (!deleteFailureRecorded)
+                            {
+                                deleteFailureRecorded = true;
+                                this.RecordCleanupFailure(report, "Recovery", "delete-retired-failed", retiredFile);
+                            }
+                        }
+
                         continue;
                     }
 
                     File.Move(retiredFile, originalPath);
                     report.RestoredFragments++;
                 }
+                catch (IOException ex)
+                {
+                    restoreIncomplete = true;
+                    this.RecordFailure(report, "Recovery", "restore-fragments-failed", ex);
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    restoreIncomplete = true;
+                    this.RecordFailure(report, "Recovery", "restore-fragments-failed", ex);
+                }
+            }
 
-                TryDeleteDirectory(groupDirectory);
-            }
-            catch (IOException ex)
+            // Only delete the group when every safe source was restored or discarded;
+            // otherwise the stranded .retired files must survive for the next pass.
+            // (Skipped unsafe-name entries do not block deletion: they are garbage.)
+            if (!restoreIncomplete && !TryDeleteDirectory(groupDirectory) && !deleteFailureRecorded)
             {
-                this.RecordFailure(report, "Recovery", "restore-fragments-failed", ex);
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                this.RecordFailure(report, "Recovery", "restore-fragments-failed", ex);
+                this.RecordCleanupFailure(report, "Recovery", "delete-trash-group-failed", groupDirectory);
             }
         }
 
@@ -616,7 +747,7 @@ internal sealed class ParquetMaintenanceService : IDisposable
             }
 
             var byPartition = new Dictionary<string, List<FileInfo>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var file in this.EnumerateParquetFiles(tableDirectory, report))
+            foreach (var file in this.EnumerateParquetFiles(tableDirectory, report, cancellationToken))
             {
                 try
                 {
@@ -821,11 +952,46 @@ internal sealed class ParquetMaintenanceService : IDisposable
                 return false;
             }
 
+            // Row counts alone cannot detect schema drift: union_by_name merges
+            // heterogeneous sources at equal counts (padding missing columns with
+            // NULL). Require every source to share the union schema before rewriting.
+            var expectedSchema = DuckDbSql.DescribeColumns(
+                connection,
+                $"DESCRIBE SELECT * FROM read_parquet({sourceList}, union_by_name = true);",
+                cancellationToken);
+            foreach (var sourceFile in group)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                var sourceSchema = DuckDbSql.DescribeColumns(
+                    connection,
+                    $"DESCRIBE SELECT * FROM read_parquet({DuckDbSql.PathLiteral(sourceFile.FullName)});",
+                    cancellationToken);
+                if (!expectedSchema.SequenceEqual(sourceSchema, StringComparer.Ordinal))
+                {
+                    this.RecordFailure(
+                        report,
+                        "Compaction",
+                        "verification-failed",
+                        new InvalidDataException(
+                            $"Source schema of '{sourceFile.FullName}' does not match the group schema for partition '{partitionDirectory}'; refusing to compact heterogeneous fragments."));
+                    return false;
+                }
+            }
+
             // The DuckDB read, rewrite, and verification run outside fileGate so exports can flush.
             DuckDbSql.Execute(
                 connection,
                 $"COPY (SELECT * FROM read_parquet({sourceList}, union_by_name = true)) TO {DuckDbSql.PathLiteral(tempPath)} (FORMAT PARQUET, COMPRESSION ZSTD);",
                 cancellationToken);
+
+            // Flush before the temp can be renamed to its final name during publication,
+            // so a power loss cannot persist the rename with torn file contents that
+            // recovery would then trust over the retired sources.
+            DuckDbSql.FlushFileToDisk(tempPath);
 
             if (cancellationToken.IsCancellationRequested)
             {
@@ -838,7 +1004,12 @@ internal sealed class ParquetMaintenanceService : IDisposable
                 $"SELECT COUNT(*) FROM read_parquet({DuckDbSql.PathLiteral(tempPath)});",
                 cancellationToken);
 
-            if (actualRows <= 0 || actualRows != expectedRows)
+            var actualSchema = DuckDbSql.DescribeColumns(
+                connection,
+                $"DESCRIBE SELECT * FROM read_parquet({DuckDbSql.PathLiteral(tempPath)});",
+                cancellationToken);
+
+            if (actualRows <= 0 || actualRows != expectedRows || !expectedSchema.SequenceEqual(actualSchema, StringComparer.Ordinal))
             {
                 TryDeleteFile(tempPath);
                 if (actualRows != expectedRows)
@@ -849,6 +1020,15 @@ internal sealed class ParquetMaintenanceService : IDisposable
                         "verification-failed",
                         new InvalidDataException(
                             $"Compacted row count {actualRows} did not match source row count {expectedRows} for partition '{partitionDirectory}'."));
+                }
+                else if (!expectedSchema.SequenceEqual(actualSchema, StringComparer.Ordinal))
+                {
+                    this.RecordFailure(
+                        report,
+                        "Compaction",
+                        "verification-failed",
+                        new InvalidDataException(
+                            $"Compacted schema did not match the source schema for partition '{partitionDirectory}'."));
                 }
 
                 return false;
@@ -978,8 +1158,12 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
         // Sources are no longer visible to readers. Deleting retired copies is cleanup only;
         // if it fails, recovery removes them on the next pass because the compacted file exists.
-        TryDeleteDirectory(groupTrashDirectory);
-        TryDeleteEmptyDirectory(trashRoot);
+        if (!TryDeleteDirectory(groupTrashDirectory))
+        {
+            this.RecordCleanupFailure(report, "Compaction", "cleanup-trash-failed", groupTrashDirectory);
+        }
+
+        _ = TryDeleteEmptyDirectory(trashRoot);
         return true;
     }
 
@@ -1006,14 +1190,22 @@ internal sealed class ParquetMaintenanceService : IDisposable
         }
     }
 
-    private IEnumerable<string> EnumerateParquetFiles(string root, MaintenanceReport report)
+    private IEnumerable<string> EnumerateParquetFiles(string root, MaintenanceReport report, CancellationToken cancellationToken)
     {
-        var pending = new Stack<string>();
-        pending.Push(root);
+        const int MaxDepth = 64;
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { NormalizeDirectoryKey(root) };
+        var pending = new Stack<(string Directory, int Depth)>();
+        var unsafeCandidateRecorded = false;
+        pending.Push((root, 0));
 
         while (pending.Count > 0)
         {
-            var directory = pending.Pop();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                yield break;
+            }
+
+            var (directory, depth) = pending.Pop();
 
             IEnumerable<string> files;
             try
@@ -1036,6 +1228,41 @@ internal sealed class ParquetMaintenanceService : IDisposable
                 var name = Path.GetFileName(file);
                 if (!name.StartsWith('.') && string.Equals(Path.GetExtension(name), ".parquet", StringComparison.OrdinalIgnoreCase))
                 {
+                    // Never compact a path DuckDB would glob-expand to other files
+                    // (planted glob-metacharacter names) or a symlink/junction whose
+                    // contents live outside the dataset.
+                    bool unsafeCandidate;
+                    try
+                    {
+                        unsafeCandidate = file.IndexOfAny(['*', '?', '[', ']', '{', '}']) >= 0
+                            || (new FileInfo(file).Attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint;
+                    }
+                    catch (IOException ex)
+                    {
+                        this.RecordFailure(report, "Compaction", "enumerate-files-failed", ex);
+                        continue;
+                    }
+                    catch (UnauthorizedAccessException ex)
+                    {
+                        this.RecordFailure(report, "Compaction", "enumerate-files-failed", ex);
+                        continue;
+                    }
+
+                    if (unsafeCandidate)
+                    {
+                        if (!unsafeCandidateRecorded)
+                        {
+                            unsafeCandidateRecorded = true;
+                            this.RecordFailure(
+                                report,
+                                "Compaction",
+                                "skip-unsafe-fragment",
+                                new InvalidDataException($"Skipping unsafe compaction candidate '{file}'."));
+                        }
+
+                        continue;
+                    }
+
                     yield return file;
                 }
             }
@@ -1058,15 +1285,93 @@ internal sealed class ParquetMaintenanceService : IDisposable
 
             foreach (var subdirectory in subdirectories)
             {
-                if (!Path.GetFileName(subdirectory).StartsWith('.'))
+                if (Path.GetFileName(subdirectory).StartsWith('.'))
                 {
-                    pending.Push(subdirectory);
+                    continue;
                 }
+
+                if (depth >= MaxDepth)
+                {
+                    this.RecordFailure(
+                        report,
+                        "Compaction",
+                        "enumerate-depth-limit",
+                        new IOException($"Directory depth limit ({MaxDepth}) exceeded while enumerating '{directory}'."));
+                    continue;
+                }
+
+                try
+                {
+                    // Never descend through junctions/symlinks: a cycle inside the
+                    // dataset would otherwise loop forever holding the pass gate.
+                    var info = new DirectoryInfo(subdirectory);
+                    if ((info.Attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint)
+                    {
+                        continue;
+                    }
+                }
+                catch (IOException ex)
+                {
+                    this.RecordFailure(report, "Compaction", "enumerate-directories-failed", ex);
+                    continue;
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    this.RecordFailure(report, "Compaction", "enumerate-directories-failed", ex);
+                    continue;
+                }
+
+                if (!visited.Add(NormalizeDirectoryKey(subdirectory)))
+                {
+                    continue;
+                }
+
+                pending.Push((subdirectory, depth + 1));
             }
         }
     }
 
-    private static void TryDeleteFile(string path)
+    private static string NormalizeDirectoryKey(string path)
+    {
+        return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    private static bool IsSafeRestoredFileName(string name)
+    {
+        return name.Length > 0
+            && !string.Equals(name, ".", StringComparison.Ordinal)
+            && !string.Equals(name, "..", StringComparison.Ordinal)
+            && name.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) < 0
+            && string.Equals(Path.GetFileName(name), name, StringComparison.Ordinal)
+            && name.EndsWith(".parquet", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsValidPublishedFile(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length == 0)
+            {
+                return false;
+            }
+
+            using var connection = new DuckDBConnection("Data Source=:memory:");
+            connection.Open();
+            return DuckDbSql.ExecuteScalarInt64(
+                connection,
+                $"SELECT COUNT(*) FROM read_parquet({DuckDbSql.PathLiteral(path)});") > 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DuckDBException)
+        {
+            return false;
+        }
+    }
+
+    // Delete helpers return whether the target is gone afterwards so recovery and
+    // publication cleanup can report persistent failures instead of leaking disk
+    // invisibly. Best-effort temp cleanup callers may ignore the result.
+    private static bool TryDeleteFile(string path)
     {
         try
         {
@@ -1074,16 +1379,20 @@ internal sealed class ParquetMaintenanceService : IDisposable
             {
                 File.Delete(path);
             }
+
+            return true;
         }
         catch (IOException)
         {
+            return false;
         }
         catch (UnauthorizedAccessException)
         {
+            return false;
         }
     }
 
-    private static void TryDeleteDirectory(string path)
+    private static bool TryDeleteDirectory(string path)
     {
         try
         {
@@ -1091,16 +1400,20 @@ internal sealed class ParquetMaintenanceService : IDisposable
             {
                 Directory.Delete(path, recursive: true);
             }
+
+            return true;
         }
         catch (IOException)
         {
+            return false;
         }
         catch (UnauthorizedAccessException)
         {
+            return false;
         }
     }
 
-    private static void TryDeleteEmptyDirectory(string path)
+    private static bool TryDeleteEmptyDirectory(string path)
     {
         try
         {
@@ -1108,12 +1421,16 @@ internal sealed class ParquetMaintenanceService : IDisposable
             {
                 Directory.Delete(path);
             }
+
+            return true;
         }
         catch (IOException)
         {
+            return false;
         }
         catch (UnauthorizedAccessException)
         {
+            return false;
         }
     }
 }

@@ -45,6 +45,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="MetricsDuck.Tests" />
+    <InternalsVisibleTo Include="MetricsDuck.Perf" />
   </ItemGroup>
 
 </Project>

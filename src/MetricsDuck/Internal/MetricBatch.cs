@@ -50,7 +50,12 @@ internal sealed record MetricPointRecord(
     string[] AttributeValues,
     string[] ResourceKeys,
     string[] ResourceValues,
-    bool IsOverflow);
+    bool IsOverflow)
+{
+    public long EstimatedBytes { get; set; }
+
+    public PartitionKey? Partition { get; set; }
+}
 
 internal sealed record HistogramRecord(
     DateTimeOffset Timestamp,
@@ -73,7 +78,12 @@ internal sealed record HistogramRecord(
     string[] AttributeValues,
     string[] ResourceKeys,
     string[] ResourceValues,
-    bool IsOverflow);
+    bool IsOverflow)
+{
+    public long EstimatedBytes { get; set; }
+
+    public PartitionKey? Partition { get; set; }
+}
 
 internal sealed record ExemplarRecord(
     DateTimeOffset Timestamp,
@@ -82,7 +92,12 @@ internal sealed record ExemplarRecord(
     string? TraceId,
     string? SpanId,
     string[] FilteredKeys,
-    string[] FilteredValues);
+    string[] FilteredValues)
+{
+    public long EstimatedBytes { get; set; }
+
+    public PartitionKey? Partition { get; set; }
+}
 
 internal sealed class MetricBatch
 {
@@ -100,20 +115,26 @@ internal sealed class MetricBatch
 
     public void Add(MetricPointRecord record)
     {
+        var estimatedBytes = ByteEstimate.For(record);
+        record.EstimatedBytes = estimatedBytes;
         this.Points.Add(record);
-        this.EstimatedBytes += ByteEstimate.For(record);
+        this.EstimatedBytes += estimatedBytes;
     }
 
     public void Add(HistogramRecord record)
     {
+        var estimatedBytes = ByteEstimate.For(record);
+        record.EstimatedBytes = estimatedBytes;
         this.Histograms.Add(record);
-        this.EstimatedBytes += ByteEstimate.For(record);
+        this.EstimatedBytes += estimatedBytes;
     }
 
     public void Add(ExemplarRecord record)
     {
+        var estimatedBytes = ByteEstimate.For(record);
+        record.EstimatedBytes = estimatedBytes;
         this.Exemplars.Add(record);
-        this.EstimatedBytes += ByteEstimate.For(record);
+        this.EstimatedBytes += estimatedBytes;
     }
 }
 

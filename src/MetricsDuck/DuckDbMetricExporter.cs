@@ -51,7 +51,7 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
 {
     private readonly Lock lifecycleGate = new();
     private readonly DuckDbMetricExporterOptions options;
-    private readonly DuckDbMetricStore store;
+    private readonly IMetricStagingStore store;
     private readonly ParquetMaintenanceService maintenance;
     private readonly ILogger logger;
     private readonly DataDirectoryWriterLock writerLock;
@@ -82,14 +82,16 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
         this.logger = snapshot.LoggerFactory?.CreateLogger("MetricsDuck") ?? NullLogger.Instance;
         var dataDirectory = Path.GetFullPath(snapshot.DataDirectory);
         var acquiredWriterLock = DataDirectoryWriterLock.Acquire(dataDirectory);
-        DuckDbMetricStore? newStore = null;
+        IMetricStagingStore? newStagingStore = null;
         ParquetMaintenanceService? newMaintenance = null;
         try
         {
-            newStore = new DuckDbMetricStore(snapshot, this.logger, acquiredWriterLock);
-            newMaintenance = new ParquetMaintenanceService(snapshot, newStore.FileGate, this.logger);
+            newStagingStore = snapshot.UseOffThreadFlushExperiment
+                ? new DoubleBufferedMetricStore(snapshot, this.logger, acquiredWriterLock)
+                : new DuckDbMetricStore(snapshot, this.logger, acquiredWriterLock);
+            newMaintenance = new ParquetMaintenanceService(snapshot, newStagingStore.FileGate, this.logger);
             newMaintenance.Start();
-            this.store = newStore;
+            this.store = newStagingStore;
             this.maintenance = newMaintenance;
             this.writerLock = acquiredWriterLock;
         }
@@ -106,7 +108,7 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
 
             try
             {
-                newStore?.Dispose();
+                newStagingStore?.Dispose();
             }
             catch
             {
@@ -230,28 +232,46 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
             return ExportResult.Failure;
         }
 
+        var exportStart = MetricsDuckProfiler.Timestamp();
         try
         {
-            var resource = this.ParentProvider.GetResource();
-            var materialized = MetricBatchMaterializer.Materialize(batch, resource, this.options.IncludeExemplars);
-            var status = this.store.StageAndMaybeFlush(materialized, DateTimeOffset.UtcNow);
-            if (status == StageStatus.Success)
+            try
             {
-                return ExportResult.Success;
-            }
+                var resource = this.ParentProvider.GetResource();
+                var materializeStart = MetricsDuckProfiler.Timestamp();
+                var materialized = MetricBatchMaterializer.Materialize(
+                    batch,
+                    resource,
+                    this.options.IncludeExemplars,
+                    this.options.PartitionByHour,
+                    this.options.UsePrecomputedRowMetadata);
+                MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.Materialize, materializeStart);
 
-            this.RecordBackpressure(materialized);
-            return ExportResult.Failure;
+                var stageStart = MetricsDuckProfiler.Timestamp();
+                var status = this.store.StageAndMaybeFlush(materialized, DateTimeOffset.UtcNow);
+                MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.StageAndMaybeFlushCall, stageStart);
+                if (status == StageStatus.Success)
+                {
+                    return ExportResult.Success;
+                }
+
+                this.RecordBackpressure(materialized);
+                return ExportResult.Failure;
+            }
+            catch (Exception ex)
+            {
+                // The OpenTelemetry SDK must keep running when storage or I/O fails. Staged rows that were
+                // already appended remain available for the next threshold, ForceFlush, or shutdown attempt.
+                // When the store already recorded and emitted this exception, only record it on the exporter
+                // so operators receive one event for the failure.
+                var storeRecordedSameFailure = ReferenceEquals(this.store.LastFailure?.Exception, ex);
+                this.RecordFailure("Export", "stage-or-flush-failed", ex, emitEvent: !storeRecordedSameFailure);
+                return ExportResult.Failure;
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            // The OpenTelemetry SDK must keep running when storage or I/O fails. Staged rows that were
-            // already appended remain available for the next threshold, ForceFlush, or shutdown attempt.
-            // When the store already recorded and emitted this exception, only record it on the exporter
-            // so operators receive one event for the failure.
-            var storeRecordedSameFailure = ReferenceEquals(this.store.LastFailure?.Exception, ex);
-            this.RecordFailure("Export", "stage-or-flush-failed", ex, emitEvent: !storeRecordedSameFailure);
-            return ExportResult.Failure;
+            MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.ExportTotal, exportStart);
         }
     }
 
