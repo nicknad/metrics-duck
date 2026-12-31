@@ -44,13 +44,13 @@ Every mutating operation on staging is serialized, so concurrent `Export`, `Forc
 Install the package with the .NET CLI:
 
 ```powershell
-dotnet add package MetricsDuck --version 0.2.0
+dotnet add package MetricsDuck --version 0.3.0
 ```
 
 Or add a package reference directly:
 
 ```xml
-<PackageReference Include="MetricsDuck" Version="0.2.0" />
+<PackageReference Include="MetricsDuck" Version="0.3.0" />
 ```
 
 The hosting setup example below also requires `OpenTelemetry.Extensions.Hosting`.

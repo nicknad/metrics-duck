@@ -9,7 +9,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <IsPackable>true</IsPackable>
     <PackageId>MetricsDuck</PackageId>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <Authors>nicknad</Authors>
     <Description>OpenTelemetry metric exporter that stages metrics in embedded DuckDB and writes immutable, hive-partitioned Parquet files.</Description>
     <PackageTags>opentelemetry;metrics;duckdb;parquet</PackageTags>

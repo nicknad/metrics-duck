@@ -14,11 +14,11 @@ Official references:
 ## 0. Current release facts
 
 - Package ID: `MetricsDuck`
-- Current version: `0.2.0` (`<Version>` in `src/MetricsDuck/MetricsDuck.csproj`)
+- Current version: `0.3.0` (`<Version>` in `src/MetricsDuck/MetricsDuck.csproj`)
 - TFMs: `net10.0;net11.0`
 - License: MIT (`<PackageLicenseExpression>MIT</PackageLicenseExpression>`)
 - Packed files: `README.md`, `LICENSE`, `lib/net10.0/MetricsDuck.{dll,xml}`, `lib/net11.0/MetricsDuck.{dll,xml}`
-- Symbols: `artifacts/MetricsDuck.0.2.0.snupkg` (Portable PDBs, SourceLink)
+- Symbols: `artifacts/MetricsDuck.0.3.0.snupkg` (Portable PDBs, SourceLink)
 - Needs .NET SDK 10.0.x and 11.0.x on the machine (matching CI) and the `net10.0` + `net11.0` runtimes to run both test passes.
 
 Known issue at the time of writing: CI is red on timing-sensitive test assertions (`ConcurrencyTests.cs:92`, `MaintenanceCoordinationTests.cs:35` and `:110`). The package itself builds and works; apply the proposed test fixes from the CI investigation and get green CI before uploading.
@@ -68,15 +68,15 @@ Remove-Item Env:CI
 
 Expected output in `artifacts/`:
 
-- `MetricsDuck.0.2.0.nupkg`
-- `MetricsDuck.0.2.0.snupkg`
+- `MetricsDuck.0.3.0.nupkg`
+- `MetricsDuck.0.3.0.snupkg`
 
 ## 4. Inspect the package before uploading
 
 ```powershell
 $preview = Join-Path $env:TEMP "metricsduck-nupkg-preview"
 Remove-Item -Recurse -Force $preview -ErrorAction SilentlyContinue
-Expand-Archive "artifacts/MetricsDuck.0.2.0.nupkg" -DestinationPath $preview
+Expand-Archive "artifacts/MetricsDuck.0.3.0.nupkg" -DestinationPath $preview
 Get-ChildItem -Recurse -File $preview | ForEach-Object { $_.FullName.Substring($preview.Length + 1) }
 Get-Content "$preview/MetricsDuck.nuspec"
 ```
@@ -96,7 +96,7 @@ Restore/build the packed package in a fresh temp project that has no reference t
 $root = Join-Path $env:TEMP "metricsduck-smoke"
 Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 New-Item -ItemType Directory "$root\feed", "$root\consumer" | Out-Null
-Copy-Item "artifacts/MetricsDuck.0.2.0.nupkg" "$root\feed"
+Copy-Item "artifacts/MetricsDuck.0.3.0.nupkg" "$root\feed"
 
 @"
 <?xml version="1.0" encoding="utf-8"?>
@@ -118,7 +118,7 @@ Copy-Item "artifacts/MetricsDuck.0.2.0.nupkg" "$root\feed"
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="MetricsDuck" Version="0.2.0" />
+    <PackageReference Include="MetricsDuck" Version="0.3.0" />
   </ItemGroup>
 </Project>
 '@ | Set-Content "$root\consumer\consumer.csproj"
@@ -154,7 +154,7 @@ Create a NuGet.org API key with **Push new packages and package versions** scope
 ```powershell
 $env:NUGET_API_KEY = "<your-nuget-api-key>"
 
-dotnet nuget push artifacts/MetricsDuck.0.2.0.nupkg `
+dotnet nuget push artifacts/MetricsDuck.0.3.0.nupkg `
   --source https://api.nuget.org/v3/index.json `
   --skip-duplicate
 
@@ -163,7 +163,7 @@ Remove-Item Env:NUGET_API_KEY
 
 Notes:
 
-- Push only the `.nupkg`. `dotnet nuget push` automatically pushes the adjacent `MetricsDuck.0.2.0.snupkg` from the same folder; do **not** also pass the `.snupkg` or a `*` glob, or it may be pushed twice.
+- Push only the `.nupkg`. `dotnet nuget push` automatically pushes the adjacent `MetricsDuck.0.3.0.snupkg` from the same folder; do **not** also pass the `.snupkg` or a `*` glob, or it may be pushed twice.
 - `--skip-duplicate` treats an existing package/version (409) as a warning instead of a failed push.
 - Publishing is immediate; wait for NuGet.org validation/indexing (usually minutes) before announcing.
 
@@ -177,7 +177,7 @@ No long-lived API key:
 ```yaml
 - name: Push package
   run: >
-    dotnet nuget push artifacts/MetricsDuck.0.2.0.nupkg
+    dotnet nuget push artifacts/MetricsDuck.0.3.0.nupkg
     --source https://api.nuget.org/v3/index.json
     --api-key ${{ steps.login.outputs.NUGET_API_KEY }}
     --skip-duplicate
@@ -195,14 +195,14 @@ dotnet package search MetricsDuck --exact-match --source https://api.nuget.org/v
 $consumer = Join-Path $env:TEMP "MetricsDuck.PublishedConsumer"
 Remove-Item -Recurse -Force $consumer -ErrorAction SilentlyContinue
 dotnet new console -n MetricsDuck.PublishedConsumer -o $consumer
-dotnet add "$consumer\MetricsDuck.PublishedConsumer.csproj" package MetricsDuck --version 0.2.0
+dotnet add "$consumer\MetricsDuck.PublishedConsumer.csproj" package MetricsDuck --version 0.3.0
 dotnet build "$consumer\MetricsDuck.PublishedConsumer.csproj" --configuration Release
 ```
 
 Confirm:
 
 - Package page/README renders the installation section and links correctly.
-- `MetricsDuck` version `0.2.0` resolves from nuget.org in a fresh package cache.
+- `MetricsDuck` version `0.3.0` resolves from nuget.org in a fresh package cache.
 - Symbols are listed on the package page (`Symbols` / source-link availability) after symbol validation.
 
 ## Quick copy-paste summary
@@ -218,8 +218,8 @@ Remove-Item -Recurse -Force artifacts -ErrorAction SilentlyContinue
 dotnet pack src/MetricsDuck/MetricsDuck.csproj -c Release --no-build -o artifacts
 Remove-Item Env:CI
 
-# after inspecting artifacts/MetricsDuck.0.2.0.nupkg (and .snupkg sibling)
+# after inspecting artifacts/MetricsDuck.0.3.0.nupkg (and .snupkg sibling)
 $env:NUGET_API_KEY = "<your-nuget-api-key>"
-dotnet nuget push artifacts/MetricsDuck.0.2.0.nupkg -s https://api.nuget.org/v3/index.json --skip-duplicate
+dotnet nuget push artifacts/MetricsDuck.0.3.0.nupkg -s https://api.nuget.org/v3/index.json --skip-duplicate
 Remove-Item Env:NUGET_API_KEY
 ```
