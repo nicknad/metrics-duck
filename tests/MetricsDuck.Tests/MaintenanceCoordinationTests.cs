@@ -1,6 +1,8 @@
+using System.Diagnostics.Metrics;
 using System.Reflection;
 using MetricsDuck;
 using MetricsDuck.Internal;
+using OpenTelemetry.Metrics;
 
 namespace MetricsDuck.Tests;
 
@@ -13,6 +15,10 @@ public sealed class MaintenanceCoordinationTests
         var options = new DuckDbMetricExporterOptions
         {
             DataDirectory = temp.Path,
+            FlushAge = TimeSpan.FromHours(1),
+            FlushRowThreshold = 1_000_000,
+            FlushByteThreshold = 0,
+            MaxStagedRows = 2_000_000,
             EnableBackgroundMaintenance = false,
         };
 
@@ -20,16 +26,31 @@ public sealed class MaintenanceCoordinationTests
         var store = GetField<DuckDbMetricStore>(exporter, "store");
         var maintenance = GetField<ParquetMaintenanceService>(exporter, "maintenance");
 
+        // Stage one row so the dispose final flush must enter the held FileGate before it can
+        // complete; with an empty store the flush returns without the gate and Dispose can
+        // legitimately finish while this test still holds it.
+        var meterName = TestProvider.NewMeterName("dispose-waits-maintenance");
+        using var provider = TestProvider.Build(meterName, TestProvider.LongIntervalReader(exporter));
+        using var meter = new Meter(meterName);
+        meter.CreateCounter<long>("test.dispose_waits").Add(1);
+        Assert.True(provider.ForceFlush());
+        Assert.Equal(1, exporter.StagedRowCount);
+
         Task<DuckDbMetricMaintenanceResult> passTask;
         Task disposeTask;
         Monitor.Enter(store.FileGate);
         try
         {
-            passTask = Task.Run(() => exporter.RunMaintenanceOnce());
+            passTask = StartOnDedicatedThread(() => exporter.RunMaintenanceOnce());
             Assert.True(SpinWait.SpinUntil(() => GetField<int>(maintenance, "activePasses") > 0, TimeSpan.FromSeconds(2)));
 
 #pragma warning disable IDISP017 // Explicit disposal is run concurrently to verify it waits for the active pass.
-            disposeTask = Task.Run(() => exporter.Dispose());
+            disposeTask = StartOnDedicatedThread(
+                () =>
+                {
+                    exporter.Dispose();
+                    return true;
+                });
 #pragma warning restore IDISP017
             Assert.True(SpinWait.SpinUntil(() => GetField<bool>(exporter, "disposed"), TimeSpan.FromSeconds(2)));
             Assert.False(disposeTask.IsCompleted);
@@ -97,7 +118,7 @@ public sealed class MaintenanceCoordinationTests
         {
             using (var fileGateCancellation = new CancellationTokenSource())
             {
-                var waitingForFileGate = Task.Run(() => service.RunOnce(DateTimeOffset.UtcNow, fileGateCancellation.Token));
+                var waitingForFileGate = StartOnDedicatedThread(() => service.RunOnce(DateTimeOffset.UtcNow, fileGateCancellation.Token));
                 Assert.True(SpinWait.SpinUntil(() => GetField<int>(service, "activePasses") == 1, TimeSpan.FromSeconds(2)));
                 fileGateCancellation.Cancel();
 
@@ -106,11 +127,11 @@ public sealed class MaintenanceCoordinationTests
                 Assert.Equal(0, canceledResult.CompactedGroups);
             }
 
-            var firstPass = Task.Run(() => service.RunOnce(DateTimeOffset.UtcNow));
+            var firstPass = StartOnDedicatedThread(() => service.RunOnce(DateTimeOffset.UtcNow));
             Assert.True(SpinWait.SpinUntil(() => GetField<int>(service, "activePasses") == 1, TimeSpan.FromSeconds(2)));
             using (var queuedCancellation = new CancellationTokenSource())
             {
-                var queuedPass = Task.Run(() => service.RunOnce(DateTimeOffset.UtcNow, queuedCancellation.Token));
+                var queuedPass = StartOnDedicatedThread(() => service.RunOnce(DateTimeOffset.UtcNow, queuedCancellation.Token));
                 Assert.True(SpinWait.SpinUntil(() => GetField<int>(service, "activePasses") == 2, TimeSpan.FromSeconds(2)));
                 queuedCancellation.Cancel();
 
@@ -133,6 +154,29 @@ public sealed class MaintenanceCoordinationTests
         service.RequestStop();
         Assert.True(service.WaitForStop(2_000));
         Assert.Throws<ObjectDisposedException>(() => service.RunManualOnce(DateTimeOffset.UtcNow, CancellationToken.None));
+    }
+
+    // Blocked passes run on dedicated threads so threadpool starvation under the parallel
+    // suite cannot delay activePasses registration past the spin timeouts below.
+    private static Task<T> StartOnDedicatedThread<T>(Func<T> run)
+    {
+        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                completion.SetResult(run());
+            }
+            catch (Exception ex)
+            {
+                completion.SetException(ex);
+            }
+        })
+        {
+            IsBackground = true,
+        };
+        thread.Start();
+        return completion.Task;
     }
 
     private static T GetField<T>(object instance, string name)

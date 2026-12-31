@@ -10,6 +10,7 @@ using OpenTelemetry.Metrics;
 
 namespace MetricsDuck.Tests;
 
+[Collection("MetricsDuckEventSource")]
 public sealed class LifecycleFixesTests
 {
     [Fact]
@@ -224,15 +225,46 @@ public sealed class LifecycleFixesTests
         Assert.Equal(StageStatus.Success, store.StageAndMaybeFlush(CreateBatch(50_000, now), now));
         Assert.Equal(50_000, store.StagedRowCount);
 
-        // One-millisecond timeout scopes expire before/while the 50k-row COPY can be published.
-        Assert.False(store.TryFlush(1));
-        Assert.Equal(50_000, store.StagedRowCount);
-        Assert.Equal(0, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+        // Hold the file gate on a dedicated thread so the 1 ms timeouts deterministically fail
+        // at file-publication entry instead of racing the 50k-row COPY duration.
+        using var gateEntered = new ManualResetEventSlim();
+        using var releaseGate = new ManualResetEventSlim();
+        var gateHolder = new Thread(() =>
+        {
+            Monitor.Enter(store.FileGate);
+            try
+            {
+                gateEntered.Set();
+                releaseGate.Wait();
+            }
+            finally
+            {
+                Monitor.Exit(store.FileGate);
+            }
+        })
+        {
+            IsBackground = true,
+        };
+        gateHolder.Start();
+        Assert.True(gateEntered.Wait(TimeSpan.FromSeconds(5)));
 
-        Assert.False(store.TryFlushAndDispose(1, out var completed));
-        Assert.False(completed);
-        Assert.Equal(50_000, store.StagedRowCount);
-        Assert.Equal(0, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+        bool completed;
+        try
+        {
+            Assert.False(store.TryFlush(1));
+            Assert.Equal(50_000, store.StagedRowCount);
+            Assert.Equal(0, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+
+            Assert.False(store.TryFlushAndDispose(1, out completed));
+            Assert.False(completed);
+            Assert.Equal(50_000, store.StagedRowCount);
+            Assert.Equal(0, TestDb.CountParquetFiles(temp.Path, TestDb.PointsDirectory));
+        }
+        finally
+        {
+            releaseGate.Set();
+            Assert.True(gateHolder.Join(TimeSpan.FromSeconds(5)));
+        }
 
         // A later unlimited call retries from the intact staging table and succeeds.
         Assert.True(store.TryFlushAndDispose(Timeout.Infinite, out completed));
@@ -1179,7 +1211,8 @@ public sealed class LifecycleFixesTests
 
         var forceFlushEvent = listener.Events.LastOrDefault(
             e => string.Equals(e.Name, "OperationFailed", StringComparison.Ordinal)
-                && string.Equals(PayloadString(e, "operation"), "ForceFlush", StringComparison.Ordinal));
+                && string.Equals(PayloadString(e, "operation"), "ForceFlush", StringComparison.Ordinal)
+                && string.Equals(PayloadString(e, "context"), "lifecycle-lock-timeout", StringComparison.Ordinal));
         Assert.NotNull(forceFlushEvent);
         Assert.Equal("lifecycle-lock-timeout", PayloadString(forceFlushEvent, "context"));
         Assert.Equal(1L, PayloadLong(forceFlushEvent, "stagedRows"));
@@ -1187,7 +1220,8 @@ public sealed class LifecycleFixesTests
 
         var shutdownEvent = listener.Events.LastOrDefault(
             e => string.Equals(e.Name, "OperationFailed", StringComparison.Ordinal)
-                && string.Equals(PayloadString(e, "operation"), "Shutdown", StringComparison.Ordinal));
+                && string.Equals(PayloadString(e, "operation"), "Shutdown", StringComparison.Ordinal)
+                && string.Equals(PayloadString(e, "context"), "lifecycle-lock-timeout", StringComparison.Ordinal));
         Assert.NotNull(shutdownEvent);
         Assert.Equal("lifecycle-lock-timeout", PayloadString(shutdownEvent, "context"));
         Assert.Equal(1L, PayloadLong(shutdownEvent, "stagedRows"));

@@ -5,6 +5,7 @@ using OpenTelemetry.Metrics;
 
 namespace MetricsDuck.Tests;
 
+[Collection("MetricsDuckEventSource")]
 public sealed class Tier1DiagnosticsTests
 {
     [Fact]

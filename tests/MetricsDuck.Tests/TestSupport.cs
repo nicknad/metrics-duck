@@ -37,6 +37,13 @@ internal sealed class RecordingEventListener : EventListener
     }
 }
 
+// The MetricsDuck EventSource is process-wide, so tests asserting on its events must not run
+// in parallel with any other test that can emit events into the same source.
+[CollectionDefinition("MetricsDuckEventSource", DisableParallelization = true)]
+public sealed class MetricsDuckEventSourceCollection
+{
+}
+
 internal sealed class TempDirectory : IDisposable
 {
     public TempDirectory()
