@@ -44,13 +44,13 @@ Every mutating operation on staging is serialized, so concurrent `Export`, `Forc
 Install the package with the .NET CLI:
 
 ```powershell
-dotnet add package MetricsDuck --version 0.1.0
+dotnet add package MetricsDuck --version 0.2.0
 ```
 
 Or add a package reference directly:
 
 ```xml
-<PackageReference Include="MetricsDuck" Version="0.1.0" />
+<PackageReference Include="MetricsDuck" Version="0.2.0" />
 ```
 
 The hosting setup example below also requires `OpenTelemetry.Extensions.Hosting`.
@@ -212,7 +212,8 @@ All defaults live in `DuckDbMetricExporterOptions`.
 | `CompactionTargetFileBytes` | `128 MiB` | Target compacted file size; groups are formed greedily. |
 | `RetentionPeriod` | `14 days` | Expired UTC date partitions are deleted as whole directories. |
 | `EnableBackgroundMaintenance` | `true` | Enables the background timer. Startup recovery/retention still runs when false. |
-| `LoggerFactory` | `null` | Optional `ILoggerFactory`; creates an `ILogger` in category `MetricsDuck` for failure, backpressure, cleanup, and dispose diagnostics. |
+| `IdleExportWarningWindow` | `null` | How long `Export` may receive only empty batches before a one-time idle warning (event 8 + `MetricsDuck` log warning naming the resolved data directory, stream temporality, and first-batch meter names). `null` derives `max(5 min, 20 × ExportIntervalMilliseconds)`; `TimeSpan.Zero` disables; a non-empty export rearms it. |
+| `LoggerFactory` | `null` | Optional `ILoggerFactory` for the `MetricsDuck` log category (failure, backpressure, cleanup, dispose, idle/stuck warnings). In the `AddDuckDbExporter` DI paths a null value auto-resolves the application's `ILoggerFactory` (explicit value wins; filter the `MetricsDuck` category to opt out). With direct construction and no factory set, diagnostics go only to the `MetricsDuck` EventSource. |
 
 Byte figures are deliberately conservative estimates of staged payload size, not exact process RSS.
 
@@ -458,7 +459,9 @@ For exponential histograms, use `exp_scale` and `pos_counts`/`pos_offset` instea
 
 Failures are recorded as structured `DuckDbMetricFailure` values (operation, context, exception type and message, UTC timestamp) and exposed programmatically through `DuckDbMetricExporter.GetStatus()`. `GetStatus()` returns a non-blocking `DuckDbMetricExporterStatus` with staged rows/bytes, faulted/finalized/flush-succeeded flags, and the latest failure. Manual maintenance is available through `DuckDbMetricExporter.RunMaintenanceOnce(CancellationToken)`, returning a `DuckDbMetricMaintenanceResult`.
 
-The same diagnostics are surfaced through the `System.Diagnostics.Tracing.EventSource` named **`MetricsDuck`** (observable with an in-process `EventListener` or any ETW/EventPipe listener) and, when `DuckDbMetricExporterOptions.LoggerFactory` is set, through `Microsoft.Extensions.Logging` under the **`MetricsDuck`** logger category. Both channels cover flush failures, timeouts, cleanup/faulted-store failures, backpressure, operation failures, failed disposal, and maintenance failures.
+The same diagnostics are surfaced through the `System.Diagnostics.Tracing.EventSource` named **`MetricsDuck`** (observable with an in-process `EventListener` or any ETW/EventPipe listener) and through `Microsoft.Extensions.Logging` under the **`MetricsDuck`** logger category: either via an explicitly set `DuckDbMetricExporterOptions.LoggerFactory`, or — in the `AddDuckDbExporter` DI registration paths with `LoggerFactory` left null — via the application's host `ILoggerFactory`, resolved automatically at host startup / meter-provider build / exporter resolution (an explicit factory always wins; filter the `MetricsDuck` category to opt out). With direct construction and no factory set, only the EventSource channel fires. Both channels cover flush failures, timeouts, cleanup/faulted-store failures, backpressure, operation failures, failed disposal, maintenance failures, idle-export warnings, and stuck-staging warnings. The exporter also logs its effective configuration once at startup (`Information`, e.g. resolved absolute `DataDirectory`, temporality, flush thresholds/caps, retention, background maintenance), replayed on first logger fill in DI paths.
+
+The `MetricsDuck` EventSource also publishes EventCounters (visible with `dotnet-counters monitor --counters MetricsDuck` or any EventPipe consumer; classic in-process `EventListener` does not receive counter payloads): `exports_total`, `rejected_batches_total`, `rejected_rows_total`, `flush_failures_total`, `overflow_rows_total` (rows in successfully staged batches carrying `is_overflow`), and polling gauges `staged_rows` / `staged_bytes` (refreshed on export/flush completion and `GetStatus()`).
 
 | Event ID | Name | Level | Payload fields |
 | --- | --- | --- | --- |
@@ -469,6 +472,8 @@ The same diagnostics are surfaced through the `System.Diagnostics.Tracing.EventS
 | 5 | `DisposeFailed` | Error | `exceptionType`, `exceptionMessage`, `stagedRows`, `stagedBytes`, `storeFaulted`, `storeReleased`, `releaseExceptionType`, `releaseExceptionMessage` |
 | 6 | `ExportBackpressure` | Warning | `operation`, `context`, `reason`, `batchRows`, `batchBytes`, `stagedRows`, `stagedBytes` |
 | 7 | `MaintenanceFailed` | Error | `operation`, `context`, `exceptionType`, `exceptionMessage` |
+| 8 | `ExporterIdle` | Warning | `dataDirectory`, `temporality`, `meterCount`, `meterNames`, `idleMilliseconds` |
+| 9 | `StagingStuck` | Warning | `dataDirectory`, `stagedRows`, `stagedBytes`, `stagedAgeMilliseconds`, `thresholdMilliseconds` |
 
 Failure behavior and terminal policy:
 

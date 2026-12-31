@@ -120,9 +120,24 @@ public sealed class DuckDbMetricExporterOptions
     public bool EnableBackgroundMaintenance { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets how long the exporter must receive only empty export batches before it emits a
+    /// one-time idle warning (naming the resolved data directory, temporality, and the meter names
+    /// captured from the first export batch). <see langword="null"/> (the default) derives the window
+    /// as the greater of 5 minutes and 20 times <see cref="ExportIntervalMilliseconds"/>.
+    /// <see cref="TimeSpan.Zero"/> disables the warning. A non-empty export rearms the check.
+    /// </summary>
+    public TimeSpan? IdleExportWarningWindow { get; set; }
+
+    /// <summary>
     /// Gets or sets an optional logger factory used for diagnostics under the <c>MetricsDuck</c> logger
-    /// category. When <see langword="null"/>, failure diagnostics are only written to the
-    /// <c>MetricsDuck</c> <see cref="System.Diagnostics.Tracing.EventSource"/>.
+    /// category. When <see langword="null"/> and the exporter is registered through
+    /// <see cref="DuckDbMetricExporterExtensions.AddDuckDbExporter(MeterProviderBuilder, Action{DuckDbMetricExporterOptions})"/>
+    /// (including the <c>IServiceCollection</c> overload), the application's <see cref="ILoggerFactory"/>
+    /// from DI is resolved automatically and an explicitly set factory always wins; to keep diagnostics
+    /// out of the host pipeline, set an explicit factory or filter out the <c>MetricsDuck</c> category.
+    /// With direct construction (or a non-DI <see cref="MeterProviderBuilder"/>) and no factory set,
+    /// diagnostics are only written to the <c>MetricsDuck</c>
+    /// <see cref="System.Diagnostics.Tracing.EventSource"/>.
     /// </summary>
     public ILoggerFactory? LoggerFactory { get; set; }
 
@@ -155,6 +170,7 @@ public sealed class DuckDbMetricExporterOptions
         CompactionTargetFileBytes = this.CompactionTargetFileBytes,
         RetentionPeriod = this.RetentionPeriod,
         EnableBackgroundMaintenance = this.EnableBackgroundMaintenance,
+        IdleExportWarningWindow = this.IdleExportWarningWindow,
         LoggerFactory = this.LoggerFactory,
         CopyExperiment = this.CopyExperiment,
         UseArrowMapStaging = this.UseArrowMapStaging,
@@ -246,6 +262,11 @@ public sealed class DuckDbMetricExporterOptions
         if (this.RetentionPeriod <= TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(this.RetentionPeriod), this.RetentionPeriod, "RetentionPeriod must be positive.");
+        }
+
+        if (this.IdleExportWarningWindow is { } idleWindow && idleWindow < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(this.IdleExportWarningWindow), this.IdleExportWarningWindow, "IdleExportWarningWindow cannot be negative; use TimeSpan.Zero to disable the idle warning.");
         }
 
         this.CopyExperiment?.Validate();

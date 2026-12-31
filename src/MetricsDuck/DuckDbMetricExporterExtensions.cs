@@ -1,4 +1,7 @@
+using MetricsDuck.Internal;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using OpenTelemetry.Metrics;
 
 namespace MetricsDuck;
@@ -43,7 +46,16 @@ public static class DuckDbMetricExporterExtensions
         var snapshot = options.Snapshot();
         snapshot.Validate();
 
-#pragma warning disable IDISP001 // Ownership of the exporter and reader transfers to the meter provider via AddReader; DI also disposes its singleton instance and the catch disposes both on failure.
+#pragma warning disable IDISP001 // The proxy is never disposed (its Dispose is a no-op; the inner factory is host-owned). Ownership of the exporter and reader transfers to the meter provider via AddReader; DI also disposes its singleton instance and the catch disposes both on failure.
+        // ADR-0013: with no explicit factory, the exporter logs through a delegating proxy that
+        // the host fill paths below complete with the application's ILoggerFactory. An explicit
+        // options.LoggerFactory wins and skips the proxy (and its registrations) entirely.
+        MetricsDuckLoggerProxy? loggerProxy = null;
+        if (snapshot.LoggerFactory is null)
+        {
+            loggerProxy = new MetricsDuckLoggerProxy();
+            snapshot.LoggerFactory = loggerProxy;
+        }
         var exporter = new DuckDbMetricExporter(snapshot);
         PeriodicExportingMetricReader? reader = null;
         try
@@ -57,7 +69,39 @@ public static class DuckDbMetricExporterExtensions
 
             try
             {
-                builder.ConfigureServices(services => services.AddSingleton(exporter));
+                if (loggerProxy is null)
+                {
+                    builder.ConfigureServices(services => services.AddSingleton(exporter));
+                }
+                else
+                {
+                    var proxy = loggerProxy;
+
+                    // MeterProvider-build fill: the deferred builder invokes this callback with
+                    // the host IServiceProvider when the MeterProvider is constructed, covering
+                    // plain-ServiceProvider resolution of only the MeterProvider (no host startup,
+                    // no direct exporter resolution). In the SDK-direct builder the callback
+                    // still fires at Build, but no ILoggerFactory resolves there.
+                    if (builder is IDeferredMeterProviderBuilder deferredBuilder)
+                    {
+                        deferredBuilder.Configure((sp, _) => proxy.TrySet(sp.GetService<ILoggerFactory>()));
+                    }
+
+                    builder.ConfigureServices(services =>
+                    {
+                        // Host startup fills the proxy; resolving the exporter from a plain
+                        // ServiceProvider (no host) fills it here instead. In the SDK-direct
+                        // builder path no ILoggerFactory resolves and the proxy stays a
+                        // NullLogger equivalent, preserving today's behavior.
+                        services.AddSingleton<IHostedService>(
+                            sp => new MetricsDuckLoggerBridgeService(sp, proxy));
+                        services.AddSingleton<DuckDbMetricExporter>(sp =>
+                        {
+                            proxy.TrySet(sp.GetService<ILoggerFactory>());
+                            return exporter;
+                        });
+                    });
+                }
             }
             catch (NotSupportedException)
             {

@@ -55,8 +55,17 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
     private readonly ParquetMaintenanceService maintenance;
     private readonly ILogger logger;
     private readonly DataDirectoryWriterLock writerLock;
+    private readonly string dataDirectory;
+    private readonly TimeSpan? idleWarningWindow;
+    private readonly TimeSpan stuckStagingThreshold;
     private FailureInfo? lastFailure;
     private FailureInfo? lastSecondaryFailure;
+    private string[]? firstBatchMeterNames;
+    private string? firstBatchTemporality;
+    private long idleSinceTicks;
+    private int idleWarningEmitted;
+    private long idleGeneration;
+    private long stuckWarnedForTicks;
     private bool disposed;
     private bool storeFinalized;
     private bool finalFlushSucceeded;
@@ -79,9 +88,16 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
         snapshot.Validate();
 
         this.options = snapshot;
+
+        // Force-create the EventSource now so its EventCounters are attached before any
+        // counter increment site (exports, overflow, gauges) can run during store startup.
+        _ = MetricsDuckEventSource.Log;
         this.logger = snapshot.LoggerFactory?.CreateLogger("MetricsDuck") ?? NullLogger.Instance;
-        var dataDirectory = Path.GetFullPath(snapshot.DataDirectory);
-        var acquiredWriterLock = DataDirectoryWriterLock.Acquire(dataDirectory);
+        var resolvedDataDirectory = Path.GetFullPath(snapshot.DataDirectory);
+        this.dataDirectory = resolvedDataDirectory;
+        this.idleWarningWindow = ResolveIdleWarningWindow(snapshot);
+        this.stuckStagingThreshold = ResolveStuckStagingThreshold(snapshot.FlushAge);
+        var acquiredWriterLock = DataDirectoryWriterLock.Acquire(resolvedDataDirectory);
         IMetricStagingStore? newStagingStore = null;
         ParquetMaintenanceService? newMaintenance = null;
         try
@@ -118,6 +134,45 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
             acquiredWriterLock.Dispose();
             throw;
         }
+
+        // In DI paths the logger is an unfilled delegating proxy at construction: replay the
+        // one-time startup echo on first fill instead of dropping it (ADR-0013).
+        if (snapshot.LoggerFactory is MetricsDuckLoggerProxy loggerProxy)
+        {
+            loggerProxy.RegisterOnFill(() => this.LogStartupConfiguration(resolvedDataDirectory));
+        }
+        else
+        {
+            this.LogStartupConfiguration(resolvedDataDirectory);
+        }
+    }
+
+    private void LogStartupConfiguration(string dataDirectory)
+    {
+        // One-shot effective-configuration echo. Best-effort only: a throwing logger must never
+        // fail construction, and with no logger available this is a no-op.
+        try
+        {
+            this.logger.LogInformation(
+                "MetricsDuck exporter starting: dataDirectory={DataDirectory} temporalityPreference={TemporalityPreference} exportIntervalMilliseconds={ExportIntervalMilliseconds} exportTimeoutMilliseconds={ExportTimeoutMilliseconds} flushAge={FlushAge} flushRowThreshold={FlushRowThreshold} flushByteThreshold={FlushByteThreshold} maxStagedRows={MaxStagedRows} maxStagedBytes={MaxStagedBytes} partitionByHour={PartitionByHour} includeExemplars={IncludeExemplars} retentionPeriod={RetentionPeriod} enableBackgroundMaintenance={EnableBackgroundMaintenance}",
+                dataDirectory,
+                this.options.TemporalityPreference,
+                this.options.ExportIntervalMilliseconds,
+                this.options.ExportTimeoutMilliseconds,
+                this.options.FlushAge,
+                this.options.FlushRowThreshold,
+                this.options.FlushByteThreshold,
+                this.options.MaxStagedRows,
+                this.options.MaxStagedBytes,
+                this.options.PartitionByHour,
+                this.options.IncludeExemplars,
+                this.options.RetentionPeriod,
+                this.options.EnableBackgroundMaintenance);
+        }
+        catch (Exception)
+        {
+            // Best-effort diagnostics only; construction has already succeeded.
+        }
     }
 
     internal FailureInfo? LastFailure => Volatile.Read(ref this.lastFailure);
@@ -127,6 +182,12 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
     internal string? LastErrorOperation => this.LastFailure?.Operation;
 
     internal FailureInfo? LastSecondaryFailure => Volatile.Read(ref this.lastSecondaryFailure);
+
+    internal TimeSpan? IdleWarningWindow => this.idleWarningWindow;
+
+    internal TimeSpan StuckStagingThreshold => this.stuckStagingThreshold;
+
+    internal long FirstStagedAtTicksSnapshot => this.store.FirstStagedAtTicksSnapshot;
 
     internal bool StoreFinalized
     {
@@ -155,9 +216,12 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
     public DuckDbMetricExporterStatus GetStatus()
     {
         var failure = LatestFailure(this.LastFailure, this.store.LastFailure, this.maintenance.LastFailure);
+        var stagedRows = this.store.StagedRowCountSnapshot;
+        var stagedBytes = this.store.StagedBytesSnapshot;
+        MetricsDuckCounters.WriteStagedGauges(stagedRows, stagedBytes);
         return new DuckDbMetricExporterStatus(
-            this.store.StagedRowCountSnapshot,
-            this.store.StagedBytesSnapshot,
+            stagedRows,
+            stagedBytes,
             this.store.IsFaulted,
             Volatile.Read(ref this.storeFinalized),
             Volatile.Read(ref this.finalFlushSucceeded),
@@ -191,6 +255,8 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
     public DuckDbMetricMaintenanceResult RunMaintenanceOnce(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref this.disposed), this);
+
+        this.CheckStuckStagingWarning(DateTimeOffset.UtcNow);
 
         try
         {
@@ -232,11 +298,16 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
             return ExportResult.Failure;
         }
 
+        this.CheckStuckStagingWarning(DateTimeOffset.UtcNow);
+        MetricsDuckCounters.IncrementExports();
+
         var exportStart = MetricsDuckProfiler.Timestamp();
+        var sawNonEmptyBatch = false;
         try
         {
             try
             {
+                this.CaptureFirstBatchMeterNames(in batch);
                 var resource = this.ParentProvider.GetResource();
                 var materializeStart = MetricsDuckProfiler.Timestamp();
                 var materialized = MetricBatchMaterializer.Materialize(
@@ -246,13 +317,31 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
                     this.options.PartitionByHour,
                     this.options.UsePrecomputedRowMetadata);
                 MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.Materialize, materializeStart);
+                sawNonEmptyBatch = !materialized.IsEmpty;
 
                 var stageStart = MetricsDuckProfiler.Timestamp();
-                var status = this.store.StageAndMaybeFlush(materialized, DateTimeOffset.UtcNow);
+                var now = DateTimeOffset.UtcNow;
+                var status = this.store.StageAndMaybeFlush(materialized, now);
                 MetricsDuckProfiler.RecordSince(MetricsDuckProfileStage.StageAndMaybeFlushCall, stageStart);
+                this.PublishStagedGauges();
                 if (status == StageStatus.Success)
                 {
+                    MetricsDuckCounters.IncrementOverflowRows(materialized.OverflowRows);
+                    if (materialized.IsEmpty)
+                    {
+                        this.CheckIdleExportWarning(now);
+                    }
+                    else
+                    {
+                        this.ResetIdleExportState();
+                    }
+
                     return ExportResult.Success;
+                }
+
+                if (!materialized.IsEmpty)
+                {
+                    this.ResetIdleExportState();
                 }
 
                 this.RecordBackpressure(materialized);
@@ -264,6 +353,12 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
                 // already appended remain available for the next threshold, ForceFlush, or shutdown attempt.
                 // When the store already recorded and emitted this exception, only record it on the exporter
                 // so operators receive one event for the failure.
+                if (sawNonEmptyBatch)
+                {
+                    this.ResetIdleExportState();
+                }
+
+                this.PublishStagedGauges();
                 var storeRecordedSameFailure = ReferenceEquals(this.store.LastFailure?.Exception, ex);
                 this.RecordFailure("Export", "stage-or-flush-failed", ex, emitEvent: !storeRecordedSameFailure);
                 return ExportResult.Failure;
@@ -299,6 +394,7 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
                 }
 
                 var flushed = this.store.TryFlush(deadline.RemainingMilliseconds);
+                this.PublishStagedGauges();
                 if (!flushed)
                 {
                     var storeFailure = this.store.LastFailure;
@@ -317,6 +413,7 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
         }
         catch (Exception ex)
         {
+            this.PublishStagedGauges();
             this.RecordFailure("ForceFlush", "force-flush-threw", ex, emitEvent: true);
             return false;
         }
@@ -381,6 +478,7 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
 
                     this.storeFinalized = true;
                     this.finalFlushSucceeded = flushSucceeded;
+                    this.PublishStagedGauges();
                     if (!flushSucceeded)
                     {
                         var failure = this.store.LastFailure;
@@ -533,8 +631,232 @@ public sealed class DuckDbMetricExporter : BaseExporter<Metric>
         }
     }
 
+    private static TimeSpan? ResolveIdleWarningWindow(DuckDbMetricExporterOptions options)
+    {
+        if (options.IdleExportWarningWindow is { } explicitWindow)
+        {
+            return explicitWindow == TimeSpan.Zero ? null : explicitWindow;
+        }
+
+        var intervalTicks = TimeSpan.FromMilliseconds(options.ExportIntervalMilliseconds).Ticks;
+        var twentyTimesInterval = intervalTicks > TimeSpan.MaxValue.Ticks / 20
+            ? TimeSpan.MaxValue.Ticks
+            : intervalTicks * 20;
+        return TimeSpan.FromTicks(Math.Max(TimeSpan.FromMinutes(5).Ticks, twentyTimesInterval));
+    }
+
+    private void CaptureFirstBatchMeterNames(in Batch<Metric> batch)
+    {
+        if (this.idleWarningWindow is null || Volatile.Read(ref this.firstBatchMeterNames) is not null)
+        {
+            return;
+        }
+
+        // First non-empty batch capture only: empty batches publish nothing, so capture retries
+        // on later exports until a batch actually carries meters (an early empty collect must
+        // not freeze an empty meter list). Temporality is taken from the actual export stream
+        // (first Cumulative/Delta metric), not the options preference, which only describes the
+        // reader AddDuckDbExporter creates. Concurrent first exports may both capture; the
+        // first publisher wins.
+        var names = new List<string>();
+        string? temporality = null;
+        foreach (var metric in batch)
+        {
+            names.Add(metric.Name);
+            if (temporality is null)
+            {
+                temporality = metric.Temporality switch
+                {
+                    AggregationTemporality.Cumulative => "Cumulative",
+                    AggregationTemporality.Delta => "Delta",
+                    _ => null,
+                };
+            }
+        }
+
+        if (names.Count == 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref this.firstBatchMeterNames, names.ToArray(), null) is null)
+        {
+            Volatile.Write(ref this.firstBatchTemporality, temporality);
+        }
+    }
+
+    private void ResetIdleExportState()
+    {
+        if (this.idleWarningWindow is null)
+        {
+            return;
+        }
+
+        // Generation first: an in-flight empty-export check that captured the old generation
+        // must be able to tell its claim raced this reset (see CheckIdleExportWarning).
+        _ = Interlocked.Increment(ref this.idleGeneration);
+        Interlocked.Exchange(ref this.idleSinceTicks, 0);
+        Interlocked.Exchange(ref this.idleWarningEmitted, 0);
+    }
+
+    private void CheckIdleExportWarning(DateTimeOffset now)
+    {
+        // Empty-batch path only, lock-free and allocation-free until the single emission.
+        if (this.idleWarningWindow is not { } window)
+        {
+            return;
+        }
+
+        var generation = Volatile.Read(ref this.idleGeneration);
+        var since = Volatile.Read(ref this.idleSinceTicks);
+        if (since == 0)
+        {
+            _ = Interlocked.CompareExchange(ref this.idleSinceTicks, now.UtcTicks, 0);
+            return;
+        }
+
+        if (Volatile.Read(ref this.idleWarningEmitted) != 0
+            || now.UtcTicks - since < window.Ticks)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref this.idleWarningEmitted, 1, 0) != 0)
+        {
+            return;
+        }
+
+        // A concurrent non-empty export may have rearmed this episode between the age check
+        // above and the claim. Revalidate before emitting; on a raced reset, restore the
+        // latch (only if the generation is still the raced one) so the new episode can warn.
+        if (Volatile.Read(ref this.idleSinceTicks) != since
+            || Volatile.Read(ref this.idleGeneration) != generation)
+        {
+            var racedGeneration = Volatile.Read(ref this.idleGeneration);
+            if (racedGeneration == Volatile.Read(ref this.idleGeneration))
+            {
+                _ = Interlocked.CompareExchange(ref this.idleWarningEmitted, 0, 1);
+            }
+
+            return;
+        }
+
+        this.EmitIdleWarning(TimeSpan.FromTicks(now.UtcTicks - since));
+    }
+
+    private void EmitIdleWarning(TimeSpan idleFor)
+    {
+        var meterNames = Volatile.Read(ref this.firstBatchMeterNames);
+        var joined = meterNames is { Length: > 0 } ? string.Join(",", meterNames) : string.Empty;
+        var capturedTemporality = Volatile.Read(ref this.firstBatchTemporality);
+        var temporality = !string.IsNullOrEmpty(capturedTemporality)
+            ? capturedTemporality
+            : this.options.TemporalityPreference.ToString();
+        MetricsDuckEventSource.Log.ExporterIdle(
+            this.dataDirectory,
+            temporality,
+            meterNames?.Length ?? 0,
+            joined,
+            (long)idleFor.TotalMilliseconds);
+        try
+        {
+            this.logger.LogWarning(
+                "MetricsDuck exporter idle: no non-empty export batch received within the idle window: dataDirectory={DataDirectory} temporality={Temporality} meterCount={MeterCount} meters={Meters} idleMilliseconds={IdleMilliseconds}",
+                this.dataDirectory,
+                temporality,
+                meterNames?.Length ?? 0,
+                joined,
+                (long)idleFor.TotalMilliseconds);
+        }
+        catch (Exception)
+        {
+            // Best-effort diagnostics only; the EventSource event above already fired.
+        }
+    }
+
+    private static TimeSpan ResolveStuckStagingThreshold(TimeSpan flushAge)
+    {
+        var flushAgeTicks = flushAge.Ticks;
+        var triple = flushAgeTicks > TimeSpan.MaxValue.Ticks / 3
+            ? TimeSpan.MaxValue.Ticks
+            : flushAgeTicks * 3;
+        var oneMinuteTicks = TimeSpan.FromMinutes(1).Ticks;
+        var plusOneMinute = flushAgeTicks > TimeSpan.MaxValue.Ticks - oneMinuteTicks
+            ? TimeSpan.MaxValue.Ticks
+            : flushAgeTicks + oneMinuteTicks;
+        return TimeSpan.FromTicks(Math.Max(triple, plusOneMinute));
+    }
+
+    internal void CheckStuckStagingWarning(DateTimeOffset now)
+    {
+        // Lock-free snapshot reads only; never records failure state, so LastFailure semantics
+        // are untouched. One warning per staging episode, identified by its firstStagedAt:
+        // observing an empty staging snapshot (ticks 0) rearms for the next episode.
+        var firstStagedTicks = this.store.FirstStagedAtTicksSnapshot;
+        if (firstStagedTicks == 0)
+        {
+            Interlocked.Exchange(ref this.stuckWarnedForTicks, 0);
+            return;
+        }
+
+        if (this.store.StagedRowCountSnapshot <= 0
+            || Volatile.Read(ref this.stuckWarnedForTicks) == firstStagedTicks)
+        {
+            return;
+        }
+
+        var ageTicks = now.UtcTicks - firstStagedTicks;
+        if (ageTicks <= this.stuckStagingThreshold.Ticks)
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref this.stuckWarnedForTicks, firstStagedTicks) == firstStagedTicks)
+        {
+            return;
+        }
+
+        this.EmitStagingStuckWarning(TimeSpan.FromTicks(ageTicks));
+    }
+
+    private void EmitStagingStuckWarning(TimeSpan stagedAge)
+    {
+        var stagedRows = this.store.StagedRowCountSnapshot;
+        var stagedBytes = this.store.StagedBytesSnapshot;
+        var thresholdMilliseconds = (long)this.stuckStagingThreshold.TotalMilliseconds;
+        var ageMilliseconds = (long)stagedAge.TotalMilliseconds;
+        MetricsDuckEventSource.Log.StagingStuck(
+            this.dataDirectory,
+            stagedRows,
+            stagedBytes,
+            ageMilliseconds,
+            thresholdMilliseconds);
+        try
+        {
+            this.logger.LogWarning(
+                "MetricsDuck staging stuck: staged rows are older than the stuck threshold: dataDirectory={DataDirectory} stagedRows={StagedRows} stagedBytes={StagedBytes} stagedAgeMilliseconds={StagedAgeMilliseconds} thresholdMilliseconds={ThresholdMilliseconds}",
+                this.dataDirectory,
+                stagedRows,
+                stagedBytes,
+                ageMilliseconds,
+                thresholdMilliseconds);
+        }
+        catch (Exception)
+        {
+            // Best-effort diagnostics only; the EventSource event above already fired.
+        }
+    }
+
+    private void PublishStagedGauges()
+    {
+        MetricsDuckCounters.WriteStagedGauges(
+            this.store.StagedRowCountSnapshot,
+            this.store.StagedBytesSnapshot);
+    }
+
     private void RecordBackpressure(MetricBatch batch)
     {
+        MetricsDuckCounters.IncrementRejectedBatch(batch.TotalRows);
         var stagedRows = this.store.StagedRowCountSnapshot;
         var stagedBytes = this.store.StagedBytesSnapshot;
         var reason = this.BuildBackpressureReason(batch, stagedRows, stagedBytes);

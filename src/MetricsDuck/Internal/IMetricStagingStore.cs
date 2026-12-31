@@ -18,6 +18,8 @@ internal interface IMetricStagingStore : IDisposable
 
     long StagedBytesSnapshot { get; }
 
+    long FirstStagedAtTicksSnapshot { get; }
+
     StageStatus StageAndMaybeFlush(MetricBatch batch, DateTimeOffset now);
 
     bool TryFlush(int timeoutMilliseconds);

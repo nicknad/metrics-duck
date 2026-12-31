@@ -1,1 +1,3 @@
 #nullable enable
+MetricsDuck.DuckDbMetricExporterOptions.IdleExportWarningWindow.get -> System.TimeSpan?
+MetricsDuck.DuckDbMetricExporterOptions.IdleExportWarningWindow.set -> void

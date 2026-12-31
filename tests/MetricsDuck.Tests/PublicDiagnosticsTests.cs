@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using MetricsDuck;
 using OpenTelemetry.Metrics;
@@ -328,7 +329,194 @@ public sealed class PublicDiagnosticsTests
         }
     }
 
-    private sealed class RecordingLoggerFactory : ILoggerFactory
+    [Fact]
+    public async Task ServiceCollectionLogging_WithoutOptionsLoggerFactory_LogsFlushFailureToHostPipeline()
+    {
+        using var temp = new TempDirectory();
+        using var recording = new RecordingLoggerFactory();
+        var meterName = TestProvider.NewMeterName("di-logging");
+        var services = new ServiceCollection();
+        services.AddLogging(builder =>
+        {
+            builder.SetMinimumLevel(LogLevel.Trace);
+            builder.AddProvider(recording);
+        });
+        services.AddDuckDbExporter(options =>
+        {
+            options.DataDirectory = temp.Path;
+            options.ExportIntervalMilliseconds = 3_600_000;
+            options.ExportTimeoutMilliseconds = 30_000;
+            options.FlushAge = TimeSpan.FromHours(1);
+            options.FlushRowThreshold = 1_000_000;
+            options.MaxStagedRows = 2_000_000;
+            options.EnableBackgroundMaintenance = false;
+        });
+        services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(meterName));
+
+        using var provider = services.BuildServiceProvider();
+
+        // ADR-0013: the hosted-service bridge fills the exporter logger proxy at host startup.
+        foreach (var hostedService in provider.GetServices<IHostedService>())
+        {
+            await hostedService.StartAsync(CancellationToken.None);
+        }
+
+        // The one-time startup config echo (emitted at registration-time construction against
+        // the then-unfilled proxy) is replayed exactly once on first fill.
+        Assert.Contains(
+            recording.Entries,
+            entry => entry.Level == LogLevel.Information
+                && string.Equals(entry.Category, "MetricsDuck", StringComparison.Ordinal)
+                && entry.Message.Contains("exporter starting", StringComparison.Ordinal));
+
+        var exporter = provider.GetRequiredService<DuckDbMetricExporter>();
+        var meterProvider = provider.GetRequiredService<MeterProvider>();
+        using var meter = new Meter(meterName);
+        meter.CreateCounter<long>("test.di_logging").Add(1);
+        Assert.True(meterProvider.ForceFlush());
+        Assert.Equal(1, exporter.GetStatus().StagedRows);
+
+        var pointsRoot = Path.Combine(temp.Path, TestDb.PointsDirectory);
+        Directory.CreateDirectory(pointsRoot);
+        var date = DateOnly.FromDateTime(DateTime.UtcNow);
+        var blocker = Path.Combine(pointsRoot, $"date={date:yyyy-MM-dd}");
+        File.WriteAllText(blocker, "blocker");
+        try
+        {
+            Assert.False(exporter.ForceFlush());
+            Assert.Contains(
+                recording.Entries,
+                entry => entry.Level == LogLevel.Error
+                    && string.Equals(entry.Category, "MetricsDuck", StringComparison.Ordinal)
+                    && entry.Message.Contains("flush failed", StringComparison.Ordinal));
+        }
+        finally
+        {
+            File.Delete(blocker);
+        }
+    }
+
+    [Fact]
+    public async Task ServiceCollectionLogging_ExplicitOptionsLoggerFactoryTakesPrecedenceOverHostPipeline()
+    {
+        using var temp = new TempDirectory();
+        using var explicitRecording = new RecordingLoggerFactory();
+        using var hostRecording = new RecordingLoggerFactory();
+        var meterName = TestProvider.NewMeterName("di-logging-explicit");
+        var services = new ServiceCollection();
+        services.AddLogging(builder =>
+        {
+            builder.SetMinimumLevel(LogLevel.Trace);
+            builder.AddProvider(hostRecording);
+        });
+        services.AddDuckDbExporter(options =>
+        {
+            options.DataDirectory = temp.Path;
+            options.ExportIntervalMilliseconds = 3_600_000;
+            options.ExportTimeoutMilliseconds = 30_000;
+            options.FlushAge = TimeSpan.FromHours(1);
+            options.FlushRowThreshold = 1_000_000;
+            options.MaxStagedRows = 2_000_000;
+            options.EnableBackgroundMaintenance = false;
+            options.LoggerFactory = explicitRecording;
+        });
+        services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(meterName));
+
+        using var provider = services.BuildServiceProvider();
+        foreach (var hostedService in provider.GetServices<IHostedService>())
+        {
+            await hostedService.StartAsync(CancellationToken.None);
+        }
+
+        var exporter = provider.GetRequiredService<DuckDbMetricExporter>();
+        var meterProvider = provider.GetRequiredService<MeterProvider>();
+        using var meter = new Meter(meterName);
+        meter.CreateCounter<long>("test.di_logging_explicit").Add(1);
+        Assert.True(meterProvider.ForceFlush());
+
+        var pointsRoot = Path.Combine(temp.Path, TestDb.PointsDirectory);
+        Directory.CreateDirectory(pointsRoot);
+        var date = DateOnly.FromDateTime(DateTime.UtcNow);
+        var blocker = Path.Combine(pointsRoot, $"date={date:yyyy-MM-dd}");
+        File.WriteAllText(blocker, "blocker");
+        try
+        {
+            Assert.False(exporter.ForceFlush());
+            Assert.Contains(
+                explicitRecording.Entries,
+                entry => entry.Level == LogLevel.Error
+                    && string.Equals(entry.Category, "MetricsDuck", StringComparison.Ordinal)
+                    && entry.Message.Contains("flush failed", StringComparison.Ordinal));
+            Assert.DoesNotContain(
+                hostRecording.Entries,
+                entry => string.Equals(entry.Category, "MetricsDuck", StringComparison.Ordinal));
+        }
+        finally
+        {
+            File.Delete(blocker);
+        }
+    }
+
+    [Fact]
+    public void ServiceCollectionLogging_MeterProviderOnlyResolution_FillsProxyAndLogsFlushFailure()
+    {
+        using var temp = new TempDirectory();
+        using var recording = new RecordingLoggerFactory();
+        var meterName = TestProvider.NewMeterName("di-logging-meterprovider-only");
+        var services = new ServiceCollection();
+        services.AddLogging(builder =>
+        {
+            builder.SetMinimumLevel(LogLevel.Trace);
+            builder.AddProvider(recording);
+        });
+        services.AddDuckDbExporter(options =>
+        {
+            options.DataDirectory = temp.Path;
+            options.ExportIntervalMilliseconds = 3_600_000;
+            options.ExportTimeoutMilliseconds = 30_000;
+            options.FlushAge = TimeSpan.Zero;
+            options.FlushRowThreshold = 1_000_000;
+            options.MaxStagedRows = 2_000_000;
+            options.EnableBackgroundMaintenance = false;
+        });
+        services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(meterName));
+
+        using var provider = services.BuildServiceProvider();
+
+        var pointsRoot = Path.Combine(temp.Path, TestDb.PointsDirectory);
+        Directory.CreateDirectory(pointsRoot);
+        var date = DateOnly.FromDateTime(DateTime.UtcNow);
+        var blocker = Path.Combine(pointsRoot, $"date={date:yyyy-MM-dd}");
+        File.WriteAllText(blocker, "blocker");
+        try
+        {
+            // Only the MeterProvider is resolved: no host startup and no direct exporter
+            // resolution. The deferred-builder configure callback fills the proxy during
+            // MeterProvider construction (and replays the startup echo).
+            var meterProvider = provider.GetRequiredService<MeterProvider>();
+            Assert.Contains(
+                recording.Entries,
+                entry => entry.Level == LogLevel.Information
+                    && string.Equals(entry.Category, "MetricsDuck", StringComparison.Ordinal)
+                    && entry.Message.Contains("exporter starting", StringComparison.Ordinal));
+
+            using var meter = new Meter(meterName);
+            meter.CreateCounter<long>("test.di_logging_meterprovider_only").Add(1);
+            Assert.False(meterProvider.ForceFlush());
+
+            Assert.Contains(
+                recording.Entries,
+                entry => entry.Level == LogLevel.Error
+                    && string.Equals(entry.Category, "MetricsDuck", StringComparison.Ordinal)
+                    && entry.Message.Contains("flush failed", StringComparison.Ordinal));
+        }
+        finally
+        {
+            File.Delete(blocker);
+        }
+    }
+
+    private sealed class RecordingLoggerFactory : ILoggerFactory, ILoggerProvider
     {
         public ConcurrentQueue<(string Category, LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
 

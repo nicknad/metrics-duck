@@ -113,12 +113,20 @@ internal sealed class MetricBatch
 
     public bool IsEmpty => this.TotalRows == 0;
 
+    // Aggregated at batch-add time (where IsOverflow is already computed) so the exporter can
+    // publish one EventCounter increment per batch instead of per-row work in the materializer.
+    public int OverflowRows { get; private set; }
+
     public void Add(MetricPointRecord record)
     {
         var estimatedBytes = ByteEstimate.For(record);
         record.EstimatedBytes = estimatedBytes;
         this.Points.Add(record);
         this.EstimatedBytes += estimatedBytes;
+        if (record.IsOverflow)
+        {
+            this.OverflowRows++;
+        }
     }
 
     public void Add(HistogramRecord record)
@@ -127,6 +135,10 @@ internal sealed class MetricBatch
         record.EstimatedBytes = estimatedBytes;
         this.Histograms.Add(record);
         this.EstimatedBytes += estimatedBytes;
+        if (record.IsOverflow)
+        {
+            this.OverflowRows++;
+        }
     }
 
     public void Add(ExemplarRecord record)

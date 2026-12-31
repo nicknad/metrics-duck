@@ -38,8 +38,39 @@ internal sealed class MetricsDuckEventSource : EventSource
 {
     public static readonly MetricsDuckEventSource Log = new();
 
+    // EventCounter is polling-only on modern runtimes (WriteMetric publishes the current
+    // value; framework/other tooling derives rates), so totals are owned Interlocked fields
+    // published at the existing cold increment sites. With no listener attached WriteMetric
+    // is a fast no-op and the owned-field increment is the only cost.
+    // EventCounter fields must be created against this source; the totals and increment
+    // helpers live in MetricsDuckCounters because EventSource treats every additional
+    // method on a derived type as an event method (auto-assigned IDs collide with the
+    // declared events and command processing fails with a duplicate-ID error).
+    private readonly EventCounter exportsTotalCounter;
+    private readonly EventCounter rejectedBatchesTotalCounter;
+    private readonly EventCounter rejectedRowsTotalCounter;
+    private readonly EventCounter flushFailuresTotalCounter;
+    private readonly EventCounter overflowRowsTotalCounter;
+    private readonly EventCounter stagedRowsCounter;
+    private readonly EventCounter stagedBytesCounter;
+
     private MetricsDuckEventSource()
     {
+        this.exportsTotalCounter = new EventCounter("exports_total", this) { DisplayName = "Exports Total" };
+        this.rejectedBatchesTotalCounter = new EventCounter("rejected_batches_total", this) { DisplayName = "Rejected Batches Total" };
+        this.rejectedRowsTotalCounter = new EventCounter("rejected_rows_total", this) { DisplayName = "Rejected Rows Total" };
+        this.flushFailuresTotalCounter = new EventCounter("flush_failures_total", this) { DisplayName = "Flush Failures Total" };
+        this.overflowRowsTotalCounter = new EventCounter("overflow_rows_total", this) { DisplayName = "Overflow Rows Total" };
+        this.stagedRowsCounter = new EventCounter("staged_rows", this) { DisplayName = "Staged Rows" };
+        this.stagedBytesCounter = new EventCounter("staged_bytes", this) { DisplayName = "Staged Bytes" };
+        MetricsDuckCounters.Attach(
+            this.exportsTotalCounter,
+            this.rejectedBatchesTotalCounter,
+            this.rejectedRowsTotalCounter,
+            this.flushFailuresTotalCounter,
+            this.overflowRowsTotalCounter,
+            this.stagedRowsCounter,
+            this.stagedBytesCounter);
     }
 
     [Event(
@@ -168,5 +199,124 @@ internal sealed class MetricsDuckEventSource : EventSource
         string exceptionMessage)
     {
         this.WriteEvent(7, operation, context, exceptionType, exceptionMessage);
+    }
+
+    [Event(
+        8,
+        Level = EventLevel.Warning,
+        Message = "MetricsDuck exporter idle: dataDirectory={0} temporality={1} meterCount={2} meters={3} idleMilliseconds={4}")]
+    public void ExporterIdle(
+        string dataDirectory,
+        string temporality,
+        int meterCount,
+        string meterNames,
+        long idleMilliseconds)
+    {
+        this.WriteEvent(8, dataDirectory, temporality, meterCount, meterNames, idleMilliseconds);
+    }
+
+    [Event(
+        9,
+        Level = EventLevel.Warning,
+        Message = "MetricsDuck staging stuck: dataDirectory={0} stagedRows={1} stagedBytes={2} stagedAgeMilliseconds={3} thresholdMilliseconds={4}")]
+    public void StagingStuck(
+        string dataDirectory,
+        long stagedRows,
+        long stagedBytes,
+        long stagedAgeMilliseconds,
+        long thresholdMilliseconds)
+    {
+        this.WriteEvent(9, dataDirectory, stagedRows, stagedBytes, stagedAgeMilliseconds, thresholdMilliseconds);
+    }
+}
+
+/// <summary>
+/// Owned totals behind the <see cref="MetricsDuckEventSource"/> counters. EventCounter is
+/// polling-only on modern runtimes (<c>WriteMetric</c> publishes the current value;
+/// framework/other tooling derives rates), so totals are Interlocked fields here, published
+/// at the existing cold increment sites. With no listener attached <c>WriteMetric</c> is a
+/// fast no-op and the owned-field increment is the only cost. This type is deliberately not
+/// derived from EventSource (see the counter fields on <see cref="MetricsDuckEventSource"/>).
+/// </summary>
+internal static class MetricsDuckCounters
+{
+    private static EventCounter? exportsTotalCounter;
+    private static EventCounter? rejectedBatchesTotalCounter;
+    private static EventCounter? rejectedRowsTotalCounter;
+    private static EventCounter? flushFailuresTotalCounter;
+    private static EventCounter? overflowRowsTotalCounter;
+    private static EventCounter? stagedRowsCounter;
+    private static EventCounter? stagedBytesCounter;
+
+    private static long exportsTotal;
+    private static long rejectedBatchesTotal;
+    private static long rejectedRowsTotal;
+    private static long flushFailuresTotal;
+    private static long overflowRowsTotal;
+
+    internal static long ExportsTotal => Volatile.Read(ref exportsTotal);
+
+    internal static long RejectedBatchesTotal => Volatile.Read(ref rejectedBatchesTotal);
+
+    internal static long RejectedRowsTotal => Volatile.Read(ref rejectedRowsTotal);
+
+    internal static long FlushFailuresTotal => Volatile.Read(ref flushFailuresTotal);
+
+    internal static long OverflowRowsTotal => Volatile.Read(ref overflowRowsTotal);
+
+    internal static void Attach(
+        EventCounter exportsTotal,
+        EventCounter rejectedBatchesTotal,
+        EventCounter rejectedRowsTotal,
+        EventCounter flushFailuresTotal,
+        EventCounter overflowRowsTotal,
+        EventCounter stagedRows,
+        EventCounter stagedBytes)
+    {
+        exportsTotalCounter = exportsTotal;
+        rejectedBatchesTotalCounter = rejectedBatchesTotal;
+        rejectedRowsTotalCounter = rejectedRowsTotal;
+        flushFailuresTotalCounter = flushFailuresTotal;
+        overflowRowsTotalCounter = overflowRowsTotal;
+        stagedRowsCounter = stagedRows;
+        stagedBytesCounter = stagedBytes;
+    }
+
+    // Totals are computed before the null-conditional WriteMetric: counters are attached only
+    // when MetricsDuckEventSource.Log is first created, and counter?.WriteMetric(total) must
+    // never suppress the owned-field increment for early (pre-attach) increments.
+    internal static void IncrementExports()
+    {
+        var total = Interlocked.Increment(ref exportsTotal);
+        exportsTotalCounter?.WriteMetric(total);
+    }
+
+    internal static void IncrementRejectedBatch(long batchRows)
+    {
+        var batches = Interlocked.Increment(ref rejectedBatchesTotal);
+        var rows = Interlocked.Add(ref rejectedRowsTotal, batchRows);
+        rejectedBatchesTotalCounter?.WriteMetric(batches);
+        rejectedRowsTotalCounter?.WriteMetric(rows);
+    }
+
+    internal static void IncrementFlushFailure()
+    {
+        var total = Interlocked.Increment(ref flushFailuresTotal);
+        flushFailuresTotalCounter?.WriteMetric(total);
+    }
+
+    internal static void IncrementOverflowRows(long count)
+    {
+        if (count > 0)
+        {
+            var total = Interlocked.Add(ref overflowRowsTotal, count);
+            overflowRowsTotalCounter?.WriteMetric(total);
+        }
+    }
+
+    internal static void WriteStagedGauges(long stagedRows, long stagedBytes)
+    {
+        stagedRowsCounter?.WriteMetric(stagedRows);
+        stagedBytesCounter?.WriteMetric(stagedBytes);
     }
 }

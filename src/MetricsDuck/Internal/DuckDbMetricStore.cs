@@ -45,6 +45,7 @@ internal sealed class DuckDbMetricStore : IMetricStagingStore
     private long stagedRows;
     private long stagedBytes;
     private DateTimeOffset? firstStagedAt;
+    private long firstStagedAtTicks;
 
     public DuckDbMetricStore(
         DuckDbMetricExporterOptions options,
@@ -128,6 +129,11 @@ internal sealed class DuckDbMetricStore : IMetricStagingStore
     public int StagedRowCountSnapshot => checked((int)Volatile.Read(ref this.stagedRows));
 
     public long StagedBytesSnapshot => Volatile.Read(ref this.stagedBytes);
+
+    // Lock-free mirror of firstStagedAt (UTC ticks, 0 when staging is empty) for diagnostics
+    // emitted while another thread may hold the staging gate. Updated under the gate at every
+    // firstStagedAt assignment via SetFirstStagedAtLocked.
+    public long FirstStagedAtTicksSnapshot => Volatile.Read(ref this.firstStagedAtTicks);
 
     public FailureInfo? LastFailure => Volatile.Read(ref this.lastFailure);
 
@@ -990,7 +996,16 @@ internal sealed class DuckDbMetricStore : IMetricStagingStore
             this.stagedBytes += delta.Bytes;
         }
 
-        this.firstStagedAt ??= now;
+        if (this.firstStagedAt is null)
+        {
+            this.SetFirstStagedAtLocked(now);
+        }
+    }
+
+    private void SetFirstStagedAtLocked(DateTimeOffset? value)
+    {
+        this.firstStagedAt = value;
+        Volatile.Write(ref this.firstStagedAtTicks, value?.UtcTicks ?? 0);
     }
 
     private void FlushLocked(Deadline deadline, CancellationToken cancellationToken)
@@ -999,7 +1014,7 @@ internal sealed class DuckDbMetricStore : IMetricStagingStore
 
         if (this.stagedRows == 0 && this.stagedPartitions.Count == 0)
         {
-            this.firstStagedAt = null;
+            this.SetFirstStagedAtLocked(null);
             return;
         }
 
@@ -1157,7 +1172,7 @@ internal sealed class DuckDbMetricStore : IMetricStagingStore
         pending.Clear();
         this.stagedRows = 0;
         this.stagedBytes = 0;
-        this.firstStagedAt = null;
+        this.SetFirstStagedAtLocked(null);
         this.stagedPartitions.Clear();
     }
 
@@ -1181,9 +1196,10 @@ internal sealed class DuckDbMetricStore : IMetricStagingStore
             }
         }
 
-        this.firstStagedAt = this.stagedPartitions.Count == 0
-            ? null
-            : this.stagedPartitions.Values.Min(static tally => tally.FirstStagedAt);
+        this.SetFirstStagedAtLocked(
+            this.stagedPartitions.Count == 0
+                ? null
+                : this.stagedPartitions.Values.Min(static tally => tally.FirstStagedAt));
     }
 
     private void TruncateStagingLocked()
@@ -1270,6 +1286,7 @@ internal sealed class DuckDbMetricStore : IMetricStagingStore
         long stagedBytes,
         bool faulted)
     {
+        MetricsDuckCounters.IncrementFlushFailure();
         var exceptionType = FailureInfo.TypeName(exception);
         if (isTimeout)
         {

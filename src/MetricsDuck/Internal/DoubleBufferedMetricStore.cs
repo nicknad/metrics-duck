@@ -102,6 +102,10 @@ internal sealed class DoubleBufferedMetricStore : IMetricStagingStore
         }
     }
 
+    // Diagnostics snapshot from the active child only; sealed buffers drain through the worker
+    // and are not tracked by age in this experiment-only store.
+    public long FirstStagedAtTicksSnapshot => Volatile.Read(ref this.active).FirstStagedAtTicksSnapshot;
+
     public StageStatus StageAndMaybeFlush(MetricBatch batch, DateTimeOffset now)
     {
         ArgumentNullException.ThrowIfNull(batch);
@@ -525,6 +529,7 @@ internal sealed class DoubleBufferedMetricStore : IMetricStagingStore
         Volatile.Write(ref this.lastFailure, FailureInfo.Create(operation, context, exception));
         if (isTimeout)
         {
+            MetricsDuckCounters.IncrementFlushFailure();
             MetricsDuckEventSource.Log.FlushTimedOut(
                 operation,
                 context,
