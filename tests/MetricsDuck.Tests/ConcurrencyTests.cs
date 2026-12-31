@@ -22,12 +22,15 @@ public sealed class ConcurrencyTests
         using var exporter = new DuckDbMetricExporter(options);
         var meterName = TestProvider.NewMeterName("concurrency");
 
-        // A short periodic interval makes Export run continuously while other threads call ForceFlush.
+        // The long interval prevents background collects: collections happen only at the
+        // between-burst provider.ForceFlush calls below, while worker adds are quiesced.
+        // Recording measurements concurrently with a delta snapshot races the SDK's
+        // snapshot/reclaim path and can lose increments even though the exporter drops
+        // nothing. Export-vs-ForceFlush concurrency is still exercised because each
+        // collect runs Export (including threshold flushes) while the flush tasks call
+        // exporter.ForceFlush().
 #pragma warning disable IDISP001 // The reader is owned by the meter provider after TestProvider.Build attaches it via AddReader.
-        var reader = new PeriodicExportingMetricReader(exporter, exportIntervalMilliseconds: 20, exportTimeoutMilliseconds: 5_000)
-        {
-            TemporalityPreference = MetricReaderTemporalityPreference.Delta,
-        };
+        var reader = TestProvider.LongIntervalReader(exporter, MetricReaderTemporalityPreference.Delta);
 #pragma warning restore IDISP001
 
         using var provider = TestProvider.Build(meterName, reader);
@@ -36,11 +39,14 @@ public sealed class ConcurrencyTests
 
         const int workerCount = 6;
         const int incrementsPerWorker = 250;
+        const int incrementsPerBurstPerWorker = 25;
+        const int burstCount = incrementsPerWorker / incrementsPerBurstPerWorker;
+        const int burstTotal = workerCount * incrementsPerBurstPerWorker;
         const int expectedTotal = workerCount * incrementsPerWorker;
 
-        // Pre-create every series before the periodic reader starts collecting so the
-        // delta reader is not racing first-use MetricPoint creation while verifying
-        // the exporter's concurrent Export/ForceFlush behavior.
+        // Pre-create every series before the first collect so the delta reader is not
+        // racing first-use MetricPoint creation while verifying the exporter's
+        // concurrent Export/ForceFlush behavior.
         for (var worker = 0; worker < workerCount; worker++)
         {
             counter.Add(0, new KeyValuePair<string, object?>("worker", worker));
@@ -67,19 +73,47 @@ public sealed class ConcurrencyTests
             }))
             .ToArray();
 
+        var completedAdds = 0;
+        var activeBurst = -1;
+
         var workerTasks = Enumerable.Range(0, workerCount)
             .Select(worker => Task.Run(() =>
             {
-                for (var i = 0; i < incrementsPerWorker; i++)
+                for (var burst = 0; burst < burstCount; burst++)
                 {
-                    counter.Add(1, new KeyValuePair<string, object?>("worker", worker));
-                    if (i % 25 == 0)
+                    if (!SpinWait.SpinUntil(() => Volatile.Read(ref activeBurst) == burst, TimeSpan.FromSeconds(30)))
                     {
-                        Thread.Sleep(5);
+                        throw new InvalidOperationException($"Burst {burst} was never activated for worker {worker}.");
+                    }
+
+                    for (var i = 0; i < incrementsPerBurstPerWorker; i++)
+                    {
+                        counter.Add(1, new KeyValuePair<string, object?>("worker", worker));
+                        Interlocked.Increment(ref completedAdds);
+                    }
+
+                    if (!SpinWait.SpinUntil(() => Volatile.Read(ref activeBurst) != burst, TimeSpan.FromSeconds(30)))
+                    {
+                        throw new InvalidOperationException($"Burst {burst} was never deactivated for worker {worker}.");
                     }
                 }
             }))
             .ToArray();
+
+        for (var burst = 0; burst < burstCount; burst++)
+        {
+            Volatile.Write(ref activeBurst, burst);
+            var burstTarget = (burst + 1) * burstTotal;
+            Assert.True(
+                SpinWait.SpinUntil(() => Volatile.Read(ref completedAdds) >= burstTarget, TimeSpan.FromSeconds(30)),
+                $"Burst {burst} adds did not complete.");
+            Volatile.Write(ref activeBurst, -1);
+
+            // Adds are quiesced here: every worker has finished its burst quota and is
+            // waiting for the next burst activation, so this delta collect cannot race
+            // a concurrent Add.
+            Assert.True(provider.ForceFlush(30_000));
+        }
 
         await Task.WhenAll(workerTasks);
 
